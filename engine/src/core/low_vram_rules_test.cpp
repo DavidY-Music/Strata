@@ -88,8 +88,9 @@ int main() {
 
     CHECK(wddm_late_alloc_mib(true, false) == 192);
     CHECK(wddm_late_alloc_mib(true, false) >= 134 + 50);   // measured late allocation (RTX 5070, WDDM) plus a margin: the card ends at the reserve or more
-    CHECK(wddm_late_alloc_mib(true, false) <= wddm_late_alloc_mib(false, false));   // never more than the plain rule's price (#6836)
-    CHECK(wddm_late_alloc_mib(false, false) == 256);
+    CHECK(wddm_late_alloc_mib(true, false) >= wddm_late_alloc_mib(false, false));   // WDDM keeps 192 MiB floor while Linux uses kLateAllocMib (176 MiB)
+    CHECK(wddm_late_alloc_mib(false, false) == 176);
+    CHECK(wddm_late_alloc_mib(false, false, 256) == 256);                           // explicit base_late_mib override respected
     CHECK(wddm_late_alloc_mib(true, true) == 0);
 
     if (fails == 0) std::printf("low_vram_rules_test: ok\n");

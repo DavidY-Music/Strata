@@ -24,9 +24,10 @@ int main() {
     check(plain.slots == (free_b - reserve_b) / blob, "late_mib 0 is the old sizing");
     check(a.slots == (free_b - reserve_b - kLateAllocMib * MiB) / blob, "the cache leaves reserve + late allocation");
     check(plain.slots - a.slots == kLateAllocMib * MiB / blob || plain.slots - a.slots == kLateAllocMib * MiB / blob + 1,
-          "256 MiB fewer bytes: about 100 slots of 2.5 MiB");
-    // the card ends with the reserve: free - slots*blob - priced - 244 MiB unpriced >= reserve
-    check(free_b - a.slots * blob - (184 + 244) * MiB >= 700 * MiB - blob, "the end free is the reserve, not 241 MiB under it");
+          "kLateAllocMib fewer bytes: about 70 slots of 2.5 MiB");
+    // the card ends with the reserve: free - slots*blob - priced - unpriced (measured 136-144 MiB after cuBLAS warm-up moved before cache sizing) >= reserve
+    check(free_b - a.slots * blob - (184 + 144) * MiB >= 700 * MiB - blob, "the end free is at least the reserve after unpriced late alloc");
+    check(free_b - a.slots * blob - (184 + kLateAllocMib) * MiB >= 700 * MiB - blob, "kLateAllocMib keeps the reserve within one slot");
     // a small card: not enough for min_slots after the late allocation -> the old sizing (#496 lowers the reserve elsewhere)
     const AutoCacheSlots small = auto_cache_slots(1200 * MiB, 700 * MiB, blob, min_slots);
     check(!small.late_priced && small.slots == (500 * MiB) / blob, "a card that cannot spare it keeps the old number");

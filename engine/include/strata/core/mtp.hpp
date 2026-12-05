@@ -374,7 +374,10 @@ private:
     int32_t *h_mtp_ids_ = nullptr, *m_mtp_ids_ = nullptr;
     std::vector<int32_t> mtp_e2slot_;
     std::vector<int32_t> mtp_slot2e_;
-    std::vector<uint32_t> mtp_score_;
+    std::vector<float> mtp_score_;
+    std::vector<uint8_t> mtp_unseen_;
+    std::vector<uint8_t> mtp_used_now_;
+    int mtp_unseen_count_ = 0;
     int64_t mtp_cache_rounds_ = 0, mtp_cache_hits_ = 0, mtp_cache_misses_ = 0, mtp_cache_promos_ = 0;
     void mtp_update_cache(int n_steps);
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents

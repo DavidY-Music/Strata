@@ -389,19 +389,27 @@ void emit_table() {
 }
 
 // the per-architecture lookup, no GPU needed for its answers
-// The two Ada runs sm_89's table was merged from (mmvq_il_parity --bench --emit-table, issue 3453): by type IQ4_XS, Q4_K,
-// Q5_K, Q6_K, Q3_K, then 2/3/4 columns, then the five n_out classes.
-const int kAda4070[5][3][5] = {
-    {{0, 0, 0, 1, 0}, {1, 1, 1, 1, 1}, {2, 2, 1, 1, 1}}, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}},
-    {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {1, 2, 1, 2, 2}}, {{0, 0, 0, 0, 0}, {0, 0, 1, 2, 2}, {0, 1, 4, 1, 1}},
-    {{1, 1, 1, 2, 1}, {1, 1, 1, 1, 1}, {2, 1, 1, 1, 1}}};
-const int kAda4080[5][3][5] = {
-    {{0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}}, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}},
-    {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 0}, {0, 0, 1, 1, 1}}, {{0, 0, 0, 1, 0}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}},
-    {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}};
+// Ada (sm_89) tables in native_mmvq.cu (kIlRows_89 for 2-4 columns, kIlRows58_89 for 5-8 columns): by type
+// IQ4_XS, Q4_K, Q5_K, Q6_K, Q3_K, then columns, then the five n_out classes.
+const int kAda89[5][3][5] = {
+    {{0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}},   // IQ4_XS
+    {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}},   // Q4_K
+    {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 1, 1, 2, 2}},   // Q5_K
+    {{0, 0, 1, 1, 0}, {0, 0, 1, 2, 2}, {0, 1, 1, 1, 1}},   // Q6_K
+    {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}},   // Q3_K
+};
+const int kAda89_58[5][4][5] = {
+    {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}},   // IQ4_XS
+    {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}},   // Q4_K
+    {{0, 1, 1, 2, 2}, {0, 1, 1, 2, 2}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}},   // Q5_K
+    {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 1, 2, 2}, {0, 1, 1, 2, 2}},   // Q6_K
+    {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}},   // Q3_K
+};
 int check_tables() {
     int bad = 0;
     const char* e89 = std::getenv("STRATA_MMVQ_IL_89");
+    const char* ewide = std::getenv("STRATA_MMVQ_IL_WIDE");
+    const bool wide = ewide == nullptr || ewide[0] != '0';
     // sm_89's own tables are ON by default (#3453, 0.2.7) unless STRATA_MMVQ_IL_89=0 or STRATA_DEFAULTS=026
     const bool opt89 = strata::mmvq_il_89_resolve(e89, false, 89, strata::qwen_defaults_026());
     for (int type : {23, 12, 13, 14, 11})
@@ -409,18 +417,29 @@ int check_tables() {
             for (int n_out : {512, 2560, 6144, 10240, 12288, 248320}) {
                 const int a = native_mmvq_il_rows_for(86, type, nc, n_out);
                 if (a != 0 && a != 1 && a != 2 && a != 4) { ++bad; std::printf("FAIL table: rows %d\n", a); }
-                // sm_89 (#3453): the cells where an RTX 4070 and an RTX 4080 gave the same rows count, else 0
                 const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
                 const int ti = type == 23 ? 0 : type == 12 ? 1 : type == 13 ? 2 : type == 14 ? 3 : 4;
                 const int b = native_mmvq_il_rows_for(89, type, nc, n_out);
-                // tables on (the default): the agreement; off (=0 or STRATA_DEFAULTS=026): what sm_89 answered before #3453 (the shared table, which is
+                // tables on (the default): kIlRows_89; off (=0 or STRATA_DEFAULTS=026): the shared table (which is
                 // sm_86's except Q3_K, a type the shared table has no row for)
-                const int want = opt89 ? (kAda4070[ti][nc - 2][cls] == kAda4080[ti][nc - 2][cls] ? kAda4070[ti][nc - 2][cls] : 0)
-                                       : (type == 11 ? 0 : a);
+                const int want = opt89 ? kAda89[ti][nc - 2][cls] : (type == 11 ? 0 : a);
                 if (b != want) {
                     ++bad;
                     std::printf("FAIL table: sm_89 is %d, %s says %d at type %d ncols %d n_out %d\n", b,
-                                opt89 ? "the 4070/4080 agreement" : "the shared table", want, type, nc, n_out);
+                                opt89 ? "kIlRows_89" : "the shared table", want, type, nc, n_out);
+                }
+            }
+    // sm_89 5..8 columns (kIlRows58_89): active when opt89 && wide, else 0
+    for (int type : {23, 12, 13, 14, 11})
+        for (int nc = 5; nc <= 8; ++nc)
+            for (int n_out : {512, 2560, 6144, 10240, 12288, 248320}) {
+                const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
+                const int ti = type == 23 ? 0 : type == 12 ? 1 : type == 13 ? 2 : type == 14 ? 3 : 4;
+                const int b = native_mmvq_il_rows_for(89, type, nc, n_out);
+                const int want = (opt89 && wide) ? kAda89_58[ti][nc - 5][cls] : 0;
+                if (b != want) {
+                    ++bad;
+                    std::printf("FAIL table: sm_89 wide is %d, expected %d at type %d ncols %d n_out %d\n", b, want, type, nc, n_out);
                 }
             }
     // Volta has its own table (PR 1401): Q6_K at 2 columns, 2560 rows -> 1 row a warp; the Ampere table says 0 there
@@ -433,7 +452,7 @@ int check_tables() {
         ++bad;
         std::printf("FAIL table: the sm_60 table is not the P100's\n");
     }
-    // sm_89 one column: only Q3_K with the tables on (the 4070 and the 4080 agree), else none; wider than 4: the plain kernels
+    // sm_89 one column: only Q3_K with the tables on (the 4070 and the 4080 agree), else none
     if (native_mmvq_il_rows_for(89, 11, 1, 2560) != 0 || native_mmvq_il_rows_for(89, 11, 1, 6144) != (opt89 ? 1 : 0) ||
         native_mmvq_il_rows_for(89, 12, 1, 6144) != 0) {
         ++bad;
@@ -459,7 +478,7 @@ int check_tables() {
             std::printf("FAIL table: the sm_80 table is not the CMP 170HX's\n");
         }
     }
-    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 5, 2560) != 0 ||
+    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 9, 2560) != 0 ||
         native_mmvq_il_rows_for(86, 12, 5, 2560) != 0 || native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
         ++bad;
         std::printf("FAIL table: an unknown type or ncols must be 0\n");

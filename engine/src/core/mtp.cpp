@@ -809,13 +809,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 experts_slots_ = req_slots;
                 mtp_e2slot_.assign((size_t) g.n_expert, -1);
                 mtp_slot2e_.resize((size_t) req_slots);
-                mtp_score_.assign((size_t) g.n_expert, 0u);
+                mtp_score_.assign((size_t) g.n_expert, 0.0f);
+                mtp_unseen_.assign((size_t) g.n_expert, 0);
+                mtp_used_now_.assign((size_t) g.n_expert, 0);
+                mtp_unseen_count_ = req_slots;
                 std::vector<unsigned long long> eptr_h((size_t) g.n_expert, 0ull);
                 for (int e = 0; e < (int) g.n_expert; ++e) {
                     if (e < req_slots) {
                         mtp_e2slot_[e] = e;
                         mtp_slot2e_[e] = e;
-                        mtp_score_[e] = 1u;
+                        mtp_unseen_[e] = 1;
                         eptr_h[e] = (unsigned long long) (experts_ + (size_t) e * expert_blob_bytes_);
                     } else {
                         eptr_h[e] = (unsigned long long) (experts_host_dev_ + (size_t) e * expert_blob_bytes_);
@@ -928,6 +931,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               (!(eptr_dev_ != nullptr && owns_weights_) || mapped((size_t) (T * K * 4 + 64), (void**) &h_mtp_ids_, (void**) &m_mtp_ids_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
+    if (h_mtp_ids_ != nullptr) std::fill(h_mtp_ids_, h_mtp_ids_ + (size_t) (T * K), -1);
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
@@ -2679,55 +2683,98 @@ void MtpDrafter::mtp_update_cache(int n_steps) {
         return;
     const int n_exp = (int) g_->n_expert;
     const int K = (int) ss_->k;
-    const int n_entries = std::min(n_steps, max_t_) * K;
+    const int n_entries = std::min(std::min(n_steps, max_t_) * K, 256);
     if (n_entries <= 0 || n_exp <= experts_slots_) return;
+    if ((int) mtp_used_now_.size() < n_exp) mtp_used_now_.assign((size_t) n_exp, 0);
 
     strata_load_fence();
-    ++mtp_cache_rounds_;
-    if ((mtp_cache_rounds_ & 63) == 0) {
-        for (int e = 0; e < n_exp; ++e) mtp_score_[e] >>= 1;
-    }
-
-    uint8_t used_now[1024] = {};
-    int32_t cold_cand[128];
-    int n_cold = 0;
+    int32_t routed[256];
+    int n_routed = 0;
     for (int i = 0; i < n_entries; ++i) {
         const int32_t e = ((const volatile int32_t*) h_mtp_ids_)[i];
-        if (e < 0 || e >= n_exp) continue;
-        ++mtp_score_[e];
-        if (e < 1024) used_now[e] = 1;
-        if (mtp_e2slot_[e] >= 0) {
+        ((volatile int32_t*) h_mtp_ids_)[i] = -1;   // consume slot so chain_extend / partial rounds never double-count
+        if (e >= 0 && e < n_exp) routed[n_routed++] = e;
+    }
+    if (n_routed == 0) return;
+    std::atomic_thread_fence(std::memory_order_release);
+
+    // Smooth per-round EWMA (half-life ~69 rounds / ~200 tokens): avoids integer halving cliffs while adapting on topic shifts.
+    constexpr float kDecay = 0.990f;
+    ++mtp_cache_rounds_;
+    for (int e = 0; e < n_exp; ++e) mtp_score_[e] *= kDecay;
+
+    int32_t cold_cand[256];
+    int n_cold = 0;
+    for (int i = 0; i < n_routed; ++i) {
+        const int32_t e = routed[i];
+        const bool hit = (mtp_e2slot_[e] >= 0);
+        if (hit) {
             ++mtp_cache_hits_;
+            if (mtp_unseen_[e]) {
+                mtp_unseen_[e] = 0;
+                --mtp_unseen_count_;
+            }
         } else {
             ++mtp_cache_misses_;
-            if (mtp_score_[e] >= 2 && n_cold < 128) {
-                bool dup = false;
-                for (int j = 0; j < n_cold; ++j) if (cold_cand[j] == e) { dup = true; break; }
-                if (!dup) cold_cand[n_cold++] = e;
-            }
+        }
+        if (!mtp_used_now_[e]) {
+            mtp_used_now_[e] = 1;
+            mtp_score_[e] += 1.0f;
+            if (!hit) cold_cand[n_cold++] = e;
+        } else {
+            mtp_score_[e] += 0.5f;   // repeated across multiple draft steps in the same round
         }
     }
-    if (n_cold == 0) return;
+    if (n_cold == 0) {
+        for (int i = 0; i < n_routed; ++i) mtp_used_now_[routed[i]] = 0;
+        return;
+    }
 
-    constexpr int kMaxPromoPerRound = 4;
+    // Promote hottest cold misses first so the per-round budget always prioritizes recurrent domain experts.
+    std::sort(cold_cand, cold_cand + n_cold, [&](int32_t a, int32_t b) {
+        return mtp_score_[a] > mtp_score_[b];
+    });
+
+    constexpr int kMaxPromoCold = 10;      // rapid warmup while arbitrary initial slots 0..N-1 remain unseen
+    constexpr int kMaxPromoSteady = 6;     // steady-state promotion cap (overlaps with main-model verify window)
+    constexpr float kSteadyMinScore = 1.5f;
+    const int scan_start = (int) ((mtp_cache_rounds_ * 37ull) % (uint64_t) experts_slots_);
     int promos = 0;
-    for (int ci = 0; ci < n_cold && promos < kMaxPromoPerRound; ++ci) {
+    for (int ci = 0; ci < n_cold; ++ci) {
+        const bool cold_fill = (mtp_unseen_count_ > 0);
+        const int limit = cold_fill ? kMaxPromoCold : kMaxPromoSteady;
+        if (promos >= limit) break;
         const int32_t e = cold_cand[ci];
         if (mtp_e2slot_[e] >= 0) continue;
-        const uint32_t sc_e = mtp_score_[e];
+        const float sc_e = mtp_score_[e];
+        if (!cold_fill && sc_e < kSteadyMinScore) break;
+
         int vic_slot = -1;
-        uint32_t min_sc = UINT32_MAX;
-        for (int s = 0; s < experts_slots_; ++s) {
-            const int32_t ve = mtp_slot2e_[s];
-            if (ve >= 0 && ve < 1024 && used_now[ve]) continue;
-            const uint32_t vsc = (ve >= 0 && ve < n_exp) ? mtp_score_[ve] : 0u;
-            if (vsc < min_sc) {
-                min_sc = vsc;
-                vic_slot = s;
-                if (min_sc == 0u) break;
+        if (cold_fill) {
+            for (int s = 0; s < experts_slots_; ++s) {
+                const int32_t ve = mtp_slot2e_[s];
+                if (ve >= 0 && ve < n_exp && mtp_unseen_[ve] && !mtp_used_now_[ve]) {
+                    vic_slot = s;
+                    break;
+                }
             }
         }
-        if (vic_slot < 0 || sc_e <= min_sc) continue;
+        if (vic_slot < 0) {
+            if (promos >= kMaxPromoSteady || sc_e < kSteadyMinScore) break;
+            float min_sc = 1e30f;
+            for (int k = 0; k < experts_slots_; ++k) {
+                const int s = (scan_start + k) % experts_slots_;
+                const int32_t ve = mtp_slot2e_[s];
+                if (ve >= 0 && ve < n_exp && mtp_used_now_[ve]) continue;
+                const float vsc = (ve >= 0 && ve < n_exp) ? mtp_score_[ve] : 0.0f;
+                if (vsc < min_sc) {
+                    min_sc = vsc;
+                    vic_slot = s;
+                    if (min_sc <= 0.0f) break;
+                }
+            }
+            if (vic_slot < 0 || sc_e <= min_sc * 1.05f + 0.25f) break;
+        }
         const int32_t vic_e = mtp_slot2e_[vic_slot];
         const unsigned long long host_vic_ptr = (unsigned long long) (experts_host_dev_ + (size_t) vic_e * expert_blob_bytes_);
         const unsigned long long vram_slot_ptr = (unsigned long long) (experts_ + (size_t) vic_slot * expert_blob_bytes_);
@@ -2740,13 +2787,18 @@ void MtpDrafter::mtp_update_cache(int n_steps) {
             break;
         }
         strata::kernels::mtp_patch_eptr(eptr_dev_, e, vram_slot_ptr, cs_);
+        if (vic_e >= 0 && vic_e < n_exp && mtp_unseen_[vic_e]) {
+            mtp_unseen_[vic_e] = 0;
+            --mtp_unseen_count_;
+        }
         mtp_e2slot_[vic_e] = -1;
         mtp_e2slot_[e] = vic_slot;
         mtp_slot2e_[vic_slot] = e;
-        if (e < 1024) used_now[e] = 1;
+        mtp_unseen_[e] = 0;
         ++promos;
         ++mtp_cache_promos_;
     }
+    for (int i = 0; i < n_routed; ++i) mtp_used_now_[routed[i]] = 0;
     if (promos > 0) (void) cudaStreamQuery(cs_);
 #endif
 }
