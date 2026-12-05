@@ -9627,7 +9627,14 @@ int main(int argc, char** argv) {
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
         // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
         // the WDDM floor after all late allocations and graph captures.
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+        // Single-slot non-WDDM CUDA with --lookup-max-t <= 6 shrinks verify buffers (~90.7 -> 55.6 MiB) and skips
+        // capturing the 12-token CUDA graph (~14 MiB), recovering 48 MiB (~25 ExpertCache slots).
+        if (!wddm_discrete && !strata::qwen_defaults_026() && o.batch <= 1 && o.lookup_max_t > 0 && o.lookup_max_t <= 6) {
+            late_mib = std::max<int64_t>(112, late_mib - 48);
+        }
+#endif
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;

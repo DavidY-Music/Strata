@@ -3231,9 +3231,339 @@ __global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_up_q8_split_v2_k
     }
 }
 
+__device__ __forceinline__ uint32_t ldcs_u32_pf(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+template <int NBLOCKS>
+__device__ __forceinline__ void q8_prefetch4_warp(const uint8_t* base, int lane, uint32_t& w_lo, uint32_t& w_hi) {
+    static_assert(NBLOCKS == 2 || NBLOCKS == 4, "q8_prefetch4_warp supports 2 or 4 blocks");
+    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(base);
+    if constexpr (NBLOCKS == 4) {
+        w_lo = ldcs_u32_pf(p32 + lane);
+        w_hi = (lane < 2) ? ldcs_u32_pf(p32 + 32 + lane) : 0u;
+    } else {
+        w_lo = (lane < 17) ? ldcs_u32_pf(p32 + lane) : 0u;
+        w_hi = 0u;
+    }
+}
+
+template <int NBLOCKS>
+__device__ __forceinline__ void q8_unpack4_warp(uint32_t w_lo, uint32_t w_hi, int lane,
+                                                uint32_t& q_out, float& d_out) {
+    static_assert(NBLOCKS == 2 || NBLOCKS == 4, "q8_unpack4_warp supports 2 or 4 blocks");
+    const int bl = lane >> 3, sub = lane & 7;
+    const int dw_idx = (bl * 17) >> 1;
+    const uint32_t dw = __shfl_sync(0xffffffffu, w_lo, dw_idx);
+    const int w0_idx = ((bl * 17 + 1) >> 1) + sub;
+    const uint32_t a = __shfl_sync(0xffffffffu, w_lo, w0_idx & 31);
+    const uint32_t b = __shfl_sync(0xffffffffu, w_lo, (w0_idx + 1) & 31);
+    if constexpr (NBLOCKS == 4) {
+        const uint32_t ah = __shfl_sync(0xffffffffu, w_hi, w0_idx & 31);
+        d_out = q8_half((dw >> ((bl & 1) << 4)) & 0xffffu);
+        if ((bl & 1) == 0) {
+            q_out = __funnelshift_r(a, b, 16);
+        } else {
+            q_out = (w0_idx < 32) ? a : ah;
+        }
+    } else {
+        if (bl < 2) {
+            d_out = q8_half((dw >> ((bl & 1) << 4)) & 0xffffu);
+            q_out = ((bl & 1) == 0) ? __funnelshift_r(a, b, 16) : a;
+        } else {
+            d_out = 0.0f;
+            q_out = 0u;
+        }
+    }
+}
+
+template <int S, int UPS>
+__device__ __forceinline__ void q8_up_prefetch_steps(const uint8_t* row, int lane,
+                                                     uint32_t (&w_lo)[UPS], uint32_t (&w_hi)[UPS]) {
+    if constexpr (S < UPS) {
+        constexpr int rem = (LR / 32) - 4 * S;
+        constexpr int nb = rem >= 4 ? 4 : 2;
+        q8_prefetch4_warp<nb>(row + (size_t) (4 * S) * Q8B, lane, w_lo[S], w_hi[S]);
+        q8_up_prefetch_steps<S + 1, UPS>(row, lane, w_lo, w_hi);
+    }
+}
+
+template <int S, int UPS>
+__device__ __forceinline__ void q8_up_unpack_steps(const uint32_t (&w_lo)[UPS], const uint32_t (&w_hi)[UPS], int lane,
+                                                   uint32_t (&qs)[UPS], float (&dqs)[UPS]) {
+    if constexpr (S < UPS) {
+        constexpr int rem = (LR / 32) - 4 * S;
+        constexpr int nb = rem >= 4 ? 4 : 2;
+        q8_unpack4_warp<nb>(w_lo[S], w_hi[S], lane, qs[S], dqs[S]);
+        q8_up_unpack_steps<S + 1, UPS>(w_lo, w_hi, lane, qs, dqs);
+    }
+}
+
+// Coalesced warp-shuffle exact-FP32 Q8_0 down projection (STRATA_HC_Q8_V2):
+// - RPW=2 gives 21x16 = 336 CTAs (exact 6x56 SM waves on sm_89 RTX 4070 SUPER, zero tail wave) and half the register pressure.
+// - Streaming coalesced 32-bit loads (ld.global.cs.u32) overlap row 0 DRAM fetch with xs staging and row 1 fetch with row 0 dots.
+// - Bit-exact to gr_down_q8_fast_kernel (exact FP32 activations, same Q8_0 weights and transposed butterfly reduction).
+template <int T, int RPW = 2>
+__global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_down_q8_v2_kernel(GrMulti m, float* __restrict__ part,
+                                                                                   float* __restrict__ ssg) {
+    constexpr int P = pow2_ceil(T);
+    constexpr int RG_ = LR / (WARPS * RPW);
+    static_assert(Q8_KC / 4 <= THREADS && RPW == 2, "down_v2 geometry");
+    __shared__ __align__(16) float xs[T][Q8_KC];
+    __shared__ float red[WARPS][T];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const bool inj = rg == RG_;
+    const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
+    const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : RPW;
+    const int row0 = inj ? warp : (rg * WARPS + warp) * RPW;
+    const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
+    const int sub = lane & 7, bl = lane >> 3;
+    const int tk = tsum_token<P>(lane);
+    const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+    const size_t row_stride = (size_t) (D / 32) * Q8B;
+    const size_t kc_off = (size_t) kc * (Q8_KC / 32) * Q8B;
+
+    // Issue coalesced streaming loads for row 0 before staging xs so DRAM fetch overlaps staging + barrier.
+    uint32_t w0_lo[Q8_SPB], w0_hi[Q8_SPB];
+    if (nrows > 0 && !inj_bf16) {
+        const uint8_t* row = wb + (size_t) row0 * row_stride + kc_off;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            q8_prefetch4_warp<4>(row + (size_t) (4 * s) * Q8B, lane, w0_lo[s], w0_hi[s]);
+        }
+    }
+
+    float ssp[P];
+#pragma unroll
+    for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
+    if (t < Q8_KC / 4) {
+        const int col = kc * Q8_KC + 4 * t;
+        const float4 g = __ldg(reinterpret_cast<const float4*>(m.a[0].w_norm + col));
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+            float4 r = *reinterpret_cast<const float4*>(a.R + col);
+            if (a.apply) {
+                const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + (col - c * N));
+                r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
+                r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+            }
+            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        }
+    }
+    {
+        const float v = tsum<P>(ssp, lane);
+        if (owner) red[warp][tk] = v;
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += red[w][t];
+        ssg[t * Q8_NKC + kc] = s;
+    }
+    if (nrows == 0) return;
+
+    // Overlap row 1 DRAM fetch with row 0 unpack + dot + reduction.
+    uint32_t w1_lo[Q8_SPB], w1_hi[Q8_SPB];
+    if (nrows > 1 && !inj_bf16) {
+        const uint8_t* row = wb + (size_t) (row0 + 1) * row_stride + kc_off;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            q8_prefetch4_warp<4>(row + (size_t) (4 * s) * Q8B, lane, w1_lo[s], w1_hi[s]);
+        }
+    }
+
+    {
+        float acc[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            const int v = 32 * (4 * s + bl) + 4 * sub;
+            float4 w;
+            if (inj_bf16) {
+                const uint2 b = *reinterpret_cast<const uint2*>(m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
+                w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+            } else {
+                uint32_t qs;
+                float ds;
+                q8_unpack4_warp<4>(w0_lo[s], w0_hi[s], lane, qs, ds);
+                w = q8_four(qs, ds);
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+        const int prow = inj ? LR + warp : row0;
+        const float v = tsum<P>(acc, lane);
+        if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
+    }
+
+    if (nrows > 1) {
+        float acc[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            const int v = 32 * (4 * s + bl) + 4 * sub;
+            uint32_t qs;
+            float ds;
+            q8_unpack4_warp<4>(w1_lo[s], w1_hi[s], lane, qs, ds);
+            const float4 w = q8_four(qs, ds);
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+        const float v = tsum<P>(acc, lane);
+        if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + (row0 + 1)] = v;
+    }
+}
+
+// Coalesced warp-shuffle exact-FP32 Q8_0 up projection (STRATA_HC_Q8_V2):
+// - Only ~6 KB SMEM (vs ~19 KB for TC), leaving ~96 KB L1/SM so the 83 KB `part` buffer stays L1-resident across CTAs.
+// - At UCOLS=16 (160 CTAs = 1 wave on 56-SM RTX 4070 SUPER), halves redundant `part` traffic vs 320-CTA TC.
+// - Software-pipelined 2-row streaming coalesced weight prefetch overlaps DRAM fetch with `part -> lo` and FMA compute.
+// - Exact FP32 `lo` (zero INT8 activation quantization error) and deferred 64B-coalesced epilogue reusing `bo_prev` across HC streams.
+template <int T, int UCOLS>
+__global__ void __launch_bounds__(THREADS, (T <= 4) ? 4 : 3) gr_up_q8_v2_kernel(GrMulti m, const float* __restrict__ part,
+                                                                                 const float* __restrict__ ssg) {
+    constexpr int P = pow2_ceil(T);
+    constexpr int RPW_U = HC * UCOLS / WARPS;
+    static_assert((HC * UCOLS) % WARPS == 0 && RPW_U >= 2 && T * UCOLS <= THREADS, "up_v2 geometry");
+    __shared__ __align__(16) float lo[T][LR];
+    __shared__ float rsS[T][HC];
+    __shared__ float g[T][HC][UCOLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UCOLS;
+    const int tk = tsum_token<P>(lane);
+    const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+    const size_t up_row_stride = (size_t) (LR / 32) * Q8B;
+
+    // Issue streaming coalesced weight loads for rows 0 and 1 BEFORE `rsS` and `part -> lo` so DRAM latency hides behind prologue.
+    uint32_t w_lo[2][Q8_UPS], w_hi[2][Q8_UPS];
+    {
+        const int r0 = warp, c0 = r0 / UCOLS, dd0 = r0 - c0 * UCOLS, i0 = c0 * N + d0 + dd0;
+        q8_up_prefetch_steps<0, Q8_UPS>(m.a[0].q8_up + (size_t) i0 * up_row_stride, lane, w_lo[0], w_hi[0]);
+        const int r1 = warp + WARPS, c1 = r1 / UCOLS, dd1 = r1 - c1 * UCOLS, i1 = c1 * N + d0 + dd1;
+        q8_up_prefetch_steps<0, Q8_UPS>(m.a[0].q8_up + (size_t) i1 * up_row_stride, lane, w_lo[1], w_hi[1]);
+    }
+
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        rsS[k][c] = r;
+        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+    }
+    __syncthreads();
+
+    for (int i = t; i < T * LR; i += THREADS) {
+        const int k = i / LR, r = i - k * LR;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        const float x = sum / (float) HC;
+        lo[k][r] = x / (1.0f + __expf(-x));
+    }
+    if (blockIdx.x == 0 && t < T * HC && (m.a[0].w_inject != nullptr || m.a[0].q8_inject != nullptr)) {
+        const int k = t / HC, ir = t - k * HC;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        m.a[k].inject_out[ir] = sum;
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int qq = 0; qq < RPW_U; ++qq) {
+        const int cur = qq & 1;
+        uint32_t qs[Q8_UPS];
+        float dqs[Q8_UPS];
+        q8_up_unpack_steps<0, Q8_UPS>(w_lo[cur], w_hi[cur], lane, qs, dqs);
+        if (qq + 2 < RPW_U) {
+            const int rn = warp + (qq + 2) * WARPS;
+            const int cn = rn / UCOLS, ddn = rn - cn * UCOLS, in = cn * N + d0 + ddn;
+            q8_up_prefetch_steps<0, Q8_UPS>(m.a[0].q8_up + (size_t) in * up_row_stride, lane, w_lo[cur], w_hi[cur]);
+        }
+        float acc[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < Q8_UPS; ++s) {
+            const int v = 4 * lane + 128 * s;
+            if (v < LR) {
+                const float4 w = q8_four(qs[s], dqs[s]);
+#pragma unroll
+                for (int k = 0; k < T; ++k) {
+                    const float4 x = *reinterpret_cast<const float4*>(&lo[k][v]);
+                    acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                    acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+                }
+            }
+        }
+        const int r = warp + qq * WARPS;
+        const int c = r / UCOLS, dd = r - c * UCOLS;
+        const float mine = tsum<P>(acc, lane);
+        if (owner) g[tk][c][dd] = sigmoidf_(mine);
+    }
+    __syncthreads();
+
+    if (t < T * UCOLS) {
+        const int k = t / UCOLS, col = t - k * UCOLS;
+        const FusedGrArgs& a = m.a[k];
+        const bool apply = a.apply;
+        const float bo = apply ? a.bo_prev[d0 + col] : 0.0f;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const int i = c * N + d0 + col;
+            float rv = a.R[i];
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+                a.R_out[i] = rv;
+            }
+            const float x = __fmul_rn(__fmul_rn(rv, a.w_norm[i]), rsS[k][c]);
+            sum = __fadd_rn(sum, __fmul_rn(x, g[k][c][col]));
+        }
+        a.mixed[d0 + col] = sum / (float) HC;
+    }
+    if constexpr (UCOLS == UPM_COLS) {
+        if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);
+    } else if constexpr (UCOLS == 8) {
+        if (m.a[0].q8_mixed != nullptr) gr_q8_tail_n<4>(m, d0);
+    }
+}
+
 template <int T> void configure_q8_sm70_carveout_t() {
     (void) cudaFuncSetAttribute(gr_down_q8_sm70_kernel<T, 4, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void) cudaFuncSetAttribute(gr_down_q8_sm70_v2_kernel<T, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void) cudaFuncSetAttribute(gr_down_q8_v2_kernel<T, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+    (void) cudaFuncSetAttribute(gr_up_q8_v2_kernel<T, 16>, cudaFuncAttributePreferredSharedMemoryCarveout, (T <= 4) ? 25 : 50);
+    (void) cudaFuncSetAttribute(gr_up_q8_v2_kernel<T, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, (T <= 4) ? 25 : 50);
     (void) cudaFuncSetAttribute(gr_up_q8_split_kernel<T, 16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void) cudaFuncSetAttribute(gr_up_q8_split_v2_kernel<T, 16>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void) cudaFuncSetAttribute(gr_up_q8_split_kernel<T, 8>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -3958,9 +4288,56 @@ static int hc_q8_bf16tc_mode() {
 #endif
 }
 
+// STRATA_HC_Q8_V2: coalesced warp-shuffle exact-FP32 Q8_0 HC read (default ON on sm_80+ CUDA when STRATA_HC_Q8_TC is unset;
+// =0 disables and restores TC/scalar paths, =1 forces 16-col up / 160 CTAs, =2 forces 8-col up / 320 CTAs).
+static int hc_q8_v2_mode() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static const int v2_env = [] {
+        const char* v = std::getenv("STRATA_HC_Q8_V2");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v);
+    }();
+    if (v2_env == 0) return 0;
+    static const int tc_env = [] {
+        const char* v = std::getenv("STRATA_HC_Q8_TC");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v);
+    }();
+    if (v2_env < 0 && tc_env >= 0) return 0;
+    static int mode_dev[64] = {};   // 0 unknown, -1 unsupported, 1 = 16-col (<=84 SMs), 2 = 8-col (>84 SMs)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    if (mode_dev[dev] == 0) {
+        int ma = 0, sms = 0;
+        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 8 &&
+                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess;
+        if (!good) (void) cudaGetLastError();
+        mode_dev[dev] = good ? (sms <= 84 ? 1 : 2) : -1;
+    }
+    if (mode_dev[dev] <= 0) return 0;
+    return v2_env > 0 ? (v2_env == 2 ? 2 : 1) : mode_dev[dev];
+#endif
+}
+
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
-    // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; STRATA_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
+#if !defined(__HIPCC__)
+    const int v2_mode = hc_q8_v2_mode();
+    if (v2_mode >= 1 && (LR % 32 == 0) && ((LR / 32) % 2 == 0) && (Q8_KC / 4 <= THREADS)) {
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+        gr_down_q8_v2_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+        if (v2_mode == 2 && m.a[0].q8_mixed == nullptr) {
+            gr_up_q8_v2_kernel<T, UP8_COLS><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        } else {
+            gr_up_q8_v2_kernel<T, UPM_COLS><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        }
+        return;
+    }
+#endif
+    // High-wave coalesced INT8 TC path (STRATA_HC_Q8_V2=0 or explicit STRATA_HC_Q8_TC=1/2; =1 uses fast down + TC up,
     // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
     const int tc_mode = hc_q8_tc_mode();
     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {
