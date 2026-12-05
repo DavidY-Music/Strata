@@ -38,6 +38,9 @@
 #endif
 
 #include <cuda_fp16.h>
+#if !defined(__HIPCC__)
+#include <cuda_bf16.h>
+#endif
 #include <cuda_runtime.h>
 
 #include "strata/quant/types.hpp"   // the type ids (GGUF's numbers, the same as ggml's): Strata's own table, no ggml.h
@@ -873,7 +876,83 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 // per 32 values.  The k order inside a 16-value group is permuted the same way for both operands (stored half2 word t
 // holds values 4t, 4t + 1 and word 4 + t values 4t + 2, 4t + 3), so the activations' int8 ldmatrix fragments become
 // the F16 B fragments in registers; the accumulator layout, and so the epilogues, are the int8 kernel's.
+#if !defined(__HIPCC__)
+// Coalesced down epilogue SMEM per warp: 576 B (16-byte aligned, 0-way bank conflicts for both paths).
+//   DM16=true  (BF16): [4][72] uint16_t = 576 B -> 4 rows x 64 BF16 written as 32 coalesced 16-byte uint4 stores (128 B/row).
+//   DM16=false (FP32): [2][72] float    = 576 B -> 2 rows x 64 FP32 written as 32 coalesced 16-byte float4 stores (256 B/row).
+constexpr int kDownEpBytes = 576;
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
+    return __bfloat16_as_ushort(__float2bfloat16(v));
+}
+// Coalesced down-projection epilogue for one warp (64 output cols at col0, 8*NB routed rows at nb0).
+// Stages the warp's MMA accumulators in warp-private SMEM (ep_warp, kDownEpBytes bytes, 16-byte aligned)
+// using __syncwarp() only, then issues 16-byte coalesced uint4 (BF16) or float4 (FP32) global stores.
+template <int NB, bool DM16, bool HAS_SCALE = false>
+__device__ __forceinline__ void down_epilogue_coalesced(const float (&acc)[4][NB][4], float scale,
+                                                        uint8_t* __restrict__ ep_warp, float* __restrict__ dm,
+                                                        int row0, int nrows, int nb0, int col0,
+                                                        int lane, int g, int tig) {
+    static_assert(kMoeEmbd % 8 == 0, "kMoeEmbd must be a multiple of 8 for 16-byte aligned BF16/FP32 row stores");
+    if constexpr (DM16) {
+        uint16_t* ep = reinterpret_cast<uint16_t*>(ep_warp);   // [4][72] uint16_t (144 B/row, 16-byte aligned)
+        uint16_t* dm16 = reinterpret_cast<uint16_t*>(dm);
+        const int wr = lane >> 3, wc8 = lane & 7;              // 4 rows x 8 lanes/row (8 BF16 = 16 B per lane)
+#pragma unroll
+        for (int n = 0; n < NB; ++n) {
+            if (nb0 + 8 * n >= nrows) break;
+#pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+                uint16_t* er = ep + tig * 72;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float v0 = acc[i][n][cc], v1 = acc[i][n][2 + cc];
+                    if constexpr (HAS_SCALE) { v0 *= scale; v1 *= scale; }
+                    er[16 * i + g] = f32_to_bf16_bits(v0);
+                    er[16 * i + 8 + g] = f32_to_bf16_bits(v1);
+                }
+                __syncwarp();
+                const int r = nb0 + 8 * n + 2 * wr + cc;
+                if (r < nrows) {
+                    *(uint4*) (dm16 + (size_t) (row0 + r) * kMoeEmbd + col0 + 8 * wc8) =
+                        *(const uint4*) (ep + wr * 72 + 8 * wc8);
+                }
+                __syncwarp();
+            }
+        }
+    } else {
+        float* ep = reinterpret_cast<float*>(ep_warp);         // [2][72] float (288 B/row, 16-byte aligned, 0-way bank conflicts)
+        const int wr = lane >> 4, wc4 = lane & 15;             // 2 rows x 16 lanes/row (4 FP32 = 16 B per lane)
+#pragma unroll
+        for (int n = 0; n < NB; ++n) {
+            if (nb0 + 8 * n >= nrows) break;
+#pragma unroll
+            for (int cc = 0; cc < 2; ++cc) {
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {                  // p=0: tig in {0,1}; p=1: tig in {2,3}
+                    if ((tig >> 1) == p) {
+                        float* er = ep + (tig & 1) * 72;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            float v0 = acc[i][n][cc], v1 = acc[i][n][2 + cc];
+                            if constexpr (HAS_SCALE) { v0 *= scale; v1 *= scale; }
+                            er[16 * i + g] = v0;
+                            er[16 * i + 8 + g] = v1;
+                        }
+                    }
+                    __syncwarp();
+                    const int r = nb0 + 8 * n + 2 * (2 * p + wr) + cc;
+                    if (r < nrows) {
+                        *(float4*) (dm + (size_t) (row0 + r) * kMoeEmbd + col0 + 4 * wc4) =
+                            *(const float4*) (ep + wr * 72 + 4 * wc4);
+                    }
+                    __syncwarp();
+                }
+            }
+        }
+    }
+}
 // (CUDA, STRATA_PF_FUSED_KQ=1, A1b) a register-lean load of the K-quant gate/up sub-blocks.  The row's two decode threads (uj 0
 // and 1, adjacent lanes) read the same 32 qs bytes (Q5_K also the same 32 qh bytes) and each keeps one nibble (one bit) of every
 // byte: here each loads only its half (16 bytes: bytes 16 uj ..) and the two halves are swapped by a shuffle when the stage is
@@ -954,7 +1033,7 @@ template <> __device__ __forceinline__ void kq_lean_expand<T_Q6_K>(const uint32_
 #endif
 using WsBatch = std::conditional_t<STRATA_PF_WIDE_PARAMS != 0, WideBatch, Batch>;
 template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WsBatch>;
-template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
+template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false, bool DM16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
@@ -963,6 +1042,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
     static_assert(2 * WR <= NT, "every decode unit is a thread of the block");
     constexpr int WLDX = F16 ? WLDH : WLD;
     constexpr int WT_BYTES = WR * WLDX, WS_FLOATS = F16 ? 0 : WR * 4, ACT_STAGE = TR * AB;
+    static_assert(GU || (size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES, "down epilogue fits in wt");
     constexpr bool TWO_PASS = NT != THREADS;   // the two-pass loads (load_unit_l) only in the opt-in NT = 256 kernels
     static_assert(!(TWO_PASS && WT == T_Q5_0), "the NT = 256 kernels have no Q5_0 form");
     static_assert(!(TWO_PASS && (has_min(WT) || WT == T_Q8_0 || WT == T_Q6_K || is_tq(WT))), "the NT = 256 kernels have no K-quant / Q5_1 / Q8_0 / Q6_K / trellis form");
@@ -1363,6 +1443,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 }
             }
         }
+        if constexpr (!GU) __syncthreads();                       // K-loop done: wt buffer is free for coalesced down epilogue
         if (!on0) continue;
         if (GU) {
             // SwiGLU of feature (WR / 2) fb + 32 wf + 8 i + g (lane g of m tile i: rows 64 wf + 16 i + g and + 8), tile
@@ -1429,21 +1510,8 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 }
             }
         } else {
-#pragma unroll
-            for (int i = 0; i < 4; ++i)
-#pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    if (n == 1 && !on1) break;
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const int r = nb0 + 8 * n + 2 * tig + (q & 1);
-                        if (r < nrows) {
-                            float v = acc[i][n][q];
-                            if constexpr (WT == T_NVFP4) v *= t_down;   // (the expert's s_down)
-                            dm[(size_t) (row0 + r) * kMoeEmbd + rbase + 64 * wf + 16 * i + 8 * (q >> 1) + g] = v;
-                        }
-                    }
-                }
+            down_epilogue_coalesced<2, DM16, WT == T_NVFP4>(acc, t_down, smem + warp * kDownEpBytes, dm, row0, nrows, nb0,
+                                                            rbase + 64 * wf, lane, g, tig);
         }
     }
 #endif
@@ -1487,14 +1555,15 @@ __host__ __device__ constexpr size_t ws_htab_bytes(int t) {
     return !ws_htab(t) ? 0 : STRATA_WS_HTAB == 2 ? (size_t) (t == T_IQ3_S ? 512 : 256) * 8 + 16 * 8
                                                 : (size_t) (t == T_IQ3_S ? 512 : 256) * 16 * 8;
 }
-__host__ __device__ constexpr size_t ws_smem_bytes(int t) {
-    return (size_t) WS_SLOTS * WS_KS * (128 * WLDH + 64 * AB) + 2 * 64 * 4 + grid_bytes(t) + ws_htab_bytes(t);
+__host__ __device__ constexpr size_t ws_smem_bytes(int t, bool gu = true) {
+    return (size_t) WS_SLOTS * WS_KS * (128 * WLDH + 64 * AB) + 2 * 64 * 4 + grid_bytes(t) + ws_htab_bytes(t) +
+           (gu ? 0 : (size_t) (WS_CONS / 32) * kDownEpBytes);
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void nbar_sync(int id, int n) { asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory"); }
 __device__ __forceinline__ void nbar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory"); }
 #endif
-template <int WT, bool GU>
+template <int WT, bool GU, bool DM16 = false>
 __global__ void __launch_bounds__(WS_THREADS, 1)
 native_ws_kernel(const WsBatch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                  const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
@@ -1514,6 +1583,7 @@ native_ws_kernel(const WsBatch b, const NativeGeom geo, const Tables tb, const u
     static_assert(NS % WS_KS == 0, "whole slots");
     uint8_t* sgrid = (uint8_t*) (srow + 2 * TR);
     uint2* htab = (uint2*) (sgrid + grid_bytes(WT));            // ws_htab: [entry][4 sign bits] four F16
+    uint8_t* ep_base = sgrid + grid_bytes(WT) + ws_htab_bytes(WT);   // (!GU) consumer-only coalesced down epilogue staging
     const int tid = threadIdx.x;
     if constexpr (grid_bytes(WT) > 0) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
@@ -1763,18 +1833,314 @@ native_ws_kernel(const WsBatch b, const NativeGeom geo, const Tables tb, const u
                 }
             }
         } else {
-            const int rbase = fb * WR;
+            down_epilogue_coalesced<NB, DM16>(acc, 1.0f, ep_base + warp * kDownEpBytes, dm, row0, nrows, nb0,
+                                              fb * WR + 64 * wf, lane, g, tig);
+        }
+    }
+#endif
+}
+
+// STRATA_PF_FUSED_WS=2 (sm_80+, opt-in; exact INT8 Tensor Core mma32/mma16 + FP32 scale arithmetic matching native_kernel):
+// Warp-specialized 8-warp block (256 threads, 2 blocks/SM on 99 KB sm_89 -> 128 regs/thread ceiling, zero spills):
+//   - Warps 4-7 (128 producer threads, 1 weight row = 2 sub-blocks/thread): decode raw INT8 weights into XOR-swizzled
+//     WLD_I8 = 64 B/row SMEM (0-way bank conflicts, no i8x4_h2) + float scales + cp.async INT8 activations (precomputed row ptrs).
+//   - Warps 0-3 (128 consumer threads, WS_I8_NB = 4): each warp computes 64 weight rows (I=4 m16 tiles) x 32 routed rows
+//     (4 n8 tiles -> 4x weight reuse, half the ldsm4 vs NB=2) using INT8 mma.sync m16n8k32 / m16n8k16 (284 TOPS on sm_89).
+//   - Ring depth: 3 slots when grid_bytes <= 2048 B (46.6-48.9 KB <= 50.1 KB -> 2 blk/SM), 2 slots for IQ2_S/IQ2_XS (35.3-39.4 KB -> 2 blk/SM).
+constexpr int WS_I8_NB = 4;
+constexpr int WS_I8_WW = 2;
+constexpr int WS_I8_CONS = 32 * WS_I8_WW * (64 / (8 * WS_I8_NB));   // 128 threads (4 consumer warps)
+constexpr int WS_I8_PROD = 128;                                      // 128 threads (4 producer warps)
+constexpr int WS_I8_THREADS = WS_I8_CONS + WS_I8_PROD;               // 256 threads
+constexpr int WLD_I8 = 64;                                           // 64 int8/row, XOR-swizzled by (row & 6) << 3 (0-way bank conflicts)
+__host__ __device__ constexpr int ws_i8_slots(int t) { return grid_bytes(t) <= 2048 ? 3 : 2; }
+__host__ __device__ constexpr size_t ws_i8_smem_bytes(int t, bool gu) {
+    return (size_t) ws_i8_slots(t) * (128 * WLD_I8 + 128 * 16 + 64 * AB) + 2 * 64 * 4 + grid_bytes(t) +
+           (gu ? 0 : (size_t) (WS_I8_CONS / 32) * kDownEpBytes);
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+template <int WT, bool FULL>
+__device__ __forceinline__ void ws_i8_stage(float (&acc)[4][4][4], const uint8_t* __restrict__ W,
+                                            const float* __restrict__ S, const uint8_t* __restrict__ sa,
+                                            int a_off0, int a_off1, int b_off, int nb0, int nrows,
+                                            int wf, int g, int tig) {
+    constexpr bool K16 = per16(WT);
+    if constexpr (WT == T_Q2_0) {
+        uint32_t bq0[2][4], bq1[2][4];
+        ldsm4(bq0[0], sa + b_off);
+        ldsm4(bq1[0], sa + b_off + 32);
+        if (FULL || nb0 + 16 < nrows) {
+            ldsm4(bq0[1], sa + b_off + 16 * AB);
+            ldsm4(bq1[1], sa + b_off + 16 * AB + 32);
+        }
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 4; ++i) {
+            uint32_t a0[4], a1[4];
+            ldsm4(a0, W + a_off0 + 16 * i * WLD_I8);
+            ldsm4(a1, W + a_off1 + 16 * i * WLD_I8);
+            const float wa = S[(64 * wf + 16 * i + g) * 4];
+            const float wb = S[(64 * wf + 16 * i + 8 + g) * 4];
 #pragma unroll
-                for (int n = 0; n < NB; ++n) {
-                    if (nb0 + 8 * n >= nrows) break;
+            for (int n = 0; n < 4; ++n) {
+                if constexpr (!FULL) { if (n > 0 && nb0 + 8 * n >= nrows) break; }
+                const float2 dx0 = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + 0) * AB + 64);
+                const float2 dx1 = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + 1) * AB + 64);
+                const int pr = n >> 1, nn = n & 1;
+                int d0[4], d1[4];
+                mma32(d0, a0, bq0[pr][2 * nn], bq0[pr][2 * nn + 1]);
+                mma32(d1, a1, bq1[pr][2 * nn], bq1[pr][2 * nn + 1]);
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const int r = nb0 + 8 * n + 2 * tig + (c & 1);
-                        if (r < nrows) dm[(size_t) (row0 + r) * kMoeEmbd + rbase + 64 * wf + 16 * i + 8 * (c >> 1) + g] = acc[i][n][c];
+                for (int q = 0; q < 4; ++q) {
+                    const float2 dx = (q & 1) ? dx1 : dx0;
+                    const float t = fmaf(dx.y, dotf(d1[q]), dx.x * dotf(d0[q]));
+                    acc[i][n][q] = fmaf(q < 2 ? wa : wb, t, acc[i][n][q]);
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            uint32_t bq[2][4];
+            ldsm4(bq[0], sa + b_off + 32 * h);
+            if (FULL || nb0 + 16 < nrows) ldsm4(bq[1], sa + b_off + 16 * AB + 32 * h);
+            float dx0[4], dx1[4];
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                dx0[n] = *(const float*) (sa + (nb0 + 8 * n + 2 * tig + 0) * AB + 64 + 4 * h);
+                dx1[n] = *(const float*) (sa + (nb0 + 8 * n + 2 * tig + 1) * AB + 64 + 4 * h);
+            }
+            const int a_off_h = h ? a_off1 : a_off0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t a[4];
+                ldsm4(a, W + a_off_h + 16 * i * WLD_I8);
+                if constexpr (K16) {
+                    const float2 swa = *(const float2*) (S + (64 * wf + 16 * i + g) * 4 + 2 * h);
+                    const float2 swb = *(const float2*) (S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        if constexpr (!FULL) { if (n > 0 && nb0 + 8 * n >= nrows) break; }
+                        const int pr = n >> 1, nn = n & 1;
+                        int d0[4], d1[4];
+                        mma16(d0, a[0], a[1], bq[pr][2 * nn]);
+                        mma16(d1, a[2], a[3], bq[pr][2 * nn + 1]);
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const float v = fmaf(q < 2 ? swa.y : swb.y, dotf(d1[q]), (q < 2 ? swa.x : swb.x) * dotf(d0[q]));
+                            acc[i][n][q] = fmaf((q & 1) ? dx1[n] : dx0[n], v, acc[i][n][q]);
+                        }
+                    }
+                } else {
+                    const float wa = S[(64 * wf + 16 * i + g) * 4 + 2 * h];
+                    const float wb = S[(64 * wf + 16 * i + 8 + g) * 4 + 2 * h];
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        if constexpr (!FULL) { if (n > 0 && nb0 + 8 * n >= nrows) break; }
+                        const int pr = n >> 1, nn = n & 1;
+                        int d[4];
+                        mma32(d, a, bq[pr][2 * nn], bq[pr][2 * nn + 1]);
+#pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            const float p = (q < 2 ? wa : wb) * ((q & 1) ? dx1[n] : dx0[n]);
+                            acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
+                        }
                     }
                 }
+            }
+        }
+    }
+}
+#endif
+template <int WT, bool GU, bool DM16 = false>
+__global__ void __launch_bounds__(WS_I8_THREADS, 2)
+native_ws_i8_kernel(const WsBatch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+                    const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int TR = 64, WR = 128, WW = WS_I8_WW;
+    constexpr int SLOTS = ws_i8_slots(WT);
+    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
+    constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;
+    constexpr int ACT_LD = NS * AB;
+    constexpr int BS = block_bytes(WT);
+    constexpr int SBB = WT == T_Q2_0 ? 4 * BS : BS;
+    constexpr int WT_BYTES = WR * WLD_I8, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB;
+    constexpr bool GU256 = GU && WT != T_Q2_0;
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t* wt = smem;                                          // [SLOTS][WR][WLD_I8] raw int8 weights (XOR-swizzled)
+    float* ws = (float*) (smem + SLOTS * WT_BYTES);              // [SLOTS][WR][4] scales per 16 values
+    uint8_t* stages = (uint8_t*) (ws + SLOTS * WS_FLOATS);       // [SLOTS][TR][AB] int8 activations
+    int* srow = (int*) (stages + SLOTS * ACT_STAGE);             // [2][TR] (producers only)
+    uint8_t* sgrid = (uint8_t*) (srow + 2 * TR);                 // codebook
+    uint8_t* ep_base = sgrid + grid_bytes(WT);                   // (!GU) consumer-only coalesced down epilogue staging
+    const int tid = threadIdx.x;
+    if constexpr (grid_bytes(WT) > 0) {
+        const uint32_t* gs = (const uint32_t*) grid_src<WT>();
+        for (int i = tid; i < grid_bytes(WT) / 4; i += WS_I8_THREADS) ((uint32_t*) sgrid)[i] = gs[i];
+    }
+    __syncthreads();
+    const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
+    const int nmine = (int) blockIdx.x < nwork ? (nwork - 1 - (int) blockIdx.x) / (int) gridDim.x + 1 : 0;
+    const int qtotal = nmine * NS;
+    auto item = [&](int k, int& e, int& row0, int& nrows, int& fb) {
+        const int w = (int) blockIdx.x + k * (int) gridDim.x;
+        const int2 tl = tb.tiles[t0 + w / NFB];
+        fb = w % NFB; e = tl.x; row0 = tl.y;
+        nrows = min(TR, tb.off[e + 1] - row0);
+    };
+    if (tid >= WS_I8_CONS) {
+        // ---- producers: 128 threads, 1 weight row (2 sub-blocks) per thread + precomputed cp.async activation copies
+        const int p = tid - WS_I8_CONS, ur = p;
+        const int swz = (ur & 6) << 3;
+        const int cp_r0 = p / 5, cp_q0 = (p % 5) * 16;
+        const int cp_r1 = (p + 128) / 5, cp_q1 = ((p + 128) % 5) * 16;
+        const int cp_r2 = (p + 256) / 5, cp_q2 = ((p + 256) % 5) * 16;
+        uint32_t kv[4] = {0, 0, 0, 0};
+        if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
+#pragma unroll
+            for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
+        }
+        int q = 0;
+        for (int k = 0; k < nmine; ++k) {
+            int e, row0, nrows, fb;
+            item(k, e, row0, nrows, fb);
+            const uint8_t* blob = b.blob[e - b.e0];
+            const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
+                                           (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * geo.gu_row
+                                     : blob + geo.down_off + (size_t) (fb * WR + ur) * geo.d_row;
+            auto unit = [&](int s, int uj) -> const uint8_t* {
+                if (GU256) return wrow + (s >> 2) * BS;
+                return WT == T_IQ4_NL ? wrow + (2 * s + uj) * BS : wrow + s * BS;
+            };
+            auto sub = [&](int s, int uj) { return GU256 ? 2 * (s & 3) + uj : uj; };
+            int* sr = srow + (k & 1) * TR;
+            if (p < TR) sr[p] = p < nrows ? (GU ? src[row0 + p] : row0 + p) : -1;
+            if constexpr (GU) {
+#pragma unroll
+                for (int sb = 0; sb < 2; ++sb) {
+                    pf_l2(wrow + sb * SBB);
+                    if constexpr (SBB > 64) pf_l2(wrow + sb * SBB + SBB - 1);
+                }
+            } else {
+                for (size_t o = 0; o < geo.d_row; o += 128) pf_l2(wrow + o);
+            }
+            nbar_sync(1 + 2 * SLOTS, WS_I8_PROD);   // sr ready
+            const uint8_t* ap0 = cp_r0 < nrows ? act + (size_t) sr[cp_r0] * ACT_LD + cp_q0 : nullptr;
+            const uint8_t* ap1 = cp_r1 < nrows ? act + (size_t) sr[cp_r1] * ACT_LD + cp_q1 : nullptr;
+            const uint8_t* ap2 = (p < 64 && cp_r2 < nrows) ? act + (size_t) sr[cp_r2] * ACT_LD + cp_q2 : nullptr;
+            uint32_t raw[2][5], pc[2][NP];
+            auto issue = [&](int s) {
+#pragma unroll
+                for (int u = 0; u < 2; ++u) { LdIssue l{pc[u], 0}; uint32_t w5[5]; load_unit_l<WT>(l, unit(s, u), sub(s, u), w5); }
+            };
+            auto take = [&](int s) {
+#pragma unroll
+                for (int u = 0; u < 2; ++u) { LdTake l{pc[u], 0}; load_unit_l<WT>(l, unit(s, u), sub(s, u), raw[u]); }
+            };
+#pragma unroll
+            for (int u = 0; u < 2; ++u) load_unit<WT>(unit(0, u), sub(0, u), raw[u]);
+            if (1 < NS) issue(1);
+            for (int s = 0; s < NS; ++s, ++q) {
+                const int slot = q % SLOTS;
+                if (q >= SLOTS) nbar_sync(1 + SLOTS + slot, WS_I8_THREADS);   // consumers done with slot
+                uint8_t* st = stages + slot * ACT_STAGE;
+                const int soff = s * AB;
+                if (ap0) cp16(st + 16 * p, ap0 + soff);
+                if (ap1) cp16(st + 16 * p + 2048, ap1 + soff);
+                if (ap2) cp16(st + 16 * p + 4096, ap2 + soff);
+                cp_commit();
+                if constexpr (GU) {
+                    if ((s & 3) == 0 && (s >> 2) + 2 < GU_ROWS_K / 256) {
+                        const uint8_t* pf = wrow + ((s >> 2) + 2) * SBB;
+                        pf_l2(pf);
+                        if constexpr (SBB > 64) pf_l2(pf + SBB - 1);
+                    }
+                }
+                uint8_t* rp = wt + slot * WT_BYTES + ur * WLD_I8;
+                float* sp = ws + slot * WS_FLOATS + ur * 4;
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    uint32_t qv[8];
+                    float s0, s1;
+                    convert<WT>(raw[u], sgrid, kv, qv, s0, s1);
+                    *(uint4*) (rp + ((32 * u) ^ swz)) = make_uint4(qv[0], qv[1], qv[2], qv[3]);
+                    *(uint4*) (rp + ((32 * u + 16) ^ swz)) = make_uint4(qv[4], qv[5], qv[6], qv[7]);
+                    *(float2*) (sp + 2 * u) = make_float2(s0, s1);
+                }
+                if (s + 1 < NS) {
+                    take(s + 1);
+                    if (s + 2 < NS) issue(s + 2);
+                }
+                cp_wait<0>();
+                nbar_arrive(1 + slot, WS_I8_THREADS);   // slot full
+            }
+        }
+        return;
+    }
+    // ---- consumers: 4 warps, each 64 weight rows (4 m16 tiles) x 32 routed rows (4 n8 tiles), INT8 mma32/mma16
+    const int lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
+    const int wf = warp & 1, nb0 = 32 * (warp >> 1);
+    const int lm = lane >> 3, l8 = lane & 7;
+    const int a_row_off = (64 * wf + 8 * (lm & 1) + l8) * WLD_I8;
+    const int a_swz = (l8 & 6) << 3;
+    const int a_off0 = a_row_off + ((16 * (lm >> 1)) ^ a_swz);
+    const int a_off1 = a_row_off + ((32 + 16 * (lm >> 1)) ^ a_swz);
+    const int b_off = (nb0 + 8 * (lm >> 1) + l8) * AB + 16 * (lm & 1);
+    int q = 0;
+    for (int k = 0; k < nmine; ++k) {
+        int e, row0, nrows, fb;
+        item(k, e, row0, nrows, fb);
+        const bool on0 = nb0 < nrows, full = nb0 + 24 < nrows;
+        float acc[4][4][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[i][n][c] = 0.0f;
+        for (int s = 0; s < NS; ++s, ++q) {
+            const int slot = q % SLOTS;
+            nbar_sync(1 + slot, WS_I8_THREADS);   // slot full
+            if (on0) {
+                const uint8_t* W = wt + slot * WT_BYTES;
+                const float* S = ws + slot * WS_FLOATS;
+                const uint8_t* sa = stages + slot * ACT_STAGE;
+                if (full) ws_i8_stage<WT, true>(acc, W, S, sa, a_off0, a_off1, b_off, nb0, nrows, wf, g, tig);
+                else ws_i8_stage<WT, false>(acc, W, S, sa, a_off0, a_off1, b_off, nb0, nrows, wf, g, tig);
+            }
+            if (q + SLOTS < qtotal) nbar_arrive(1 + SLOTS + slot, WS_I8_THREADS);   // slot free
+        }
+        if (!on0) continue;
+        if constexpr (GU) {
+            const int blk = WW * fb + wf;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                if (nb0 + 8 * n >= nrows) break;
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    float h[4], am = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float gt = acc[i][n][c], up = acc[i][n][2 + c];
+                        const float hv = gt / (1.0f + __expf(-gt)) * up;
+                        h[i] = isfinite(hv) ? hv : 0.0f;
+                        am = fmaxf(am, fabsf(h[i]));
+                    }
+#pragma unroll
+                    for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    const float inv = (am > 0.0f && isfinite(am)) ? 127.0f / am : 0.0f;
+                    const int r = nb0 + 8 * n + 2 * tig + c;
+                    if (r < nrows) {
+                        uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (blk >> 1) * AB;
+                        const int hh = blk & 1;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) __float2int_rn(h[i] * inv);
+                        if (g == 0) *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                    }
+                }
+            }
+        } else {
+            down_epilogue_coalesced<4, DM16>(acc, 1.0f, ep_base + warp * kDownEpBytes, dm, row0, nrows, nb0,
+                                             fb * WR + 64 * wf, lane, g, tig);
         }
     }
 #endif
@@ -2733,7 +3099,8 @@ struct DevInfo {
     static constexpr int kNtSlots = 8;
     int occ_nt = 0;     // max blocks per multiprocessor of the NT = 256 kernels (0: not set up)
     int occ_nt_gu[kNtSlots] = {}, occ_nt_d[kNtSlots] = {};   // per-format NT = 256 occupancy so one format never clamps the rest
-    bool ws = false;    // STRATA_PF_FUSED_WS: the warp-specialized kernels are set up
+    int ws = 0;         // STRATA_PF_FUSED_WS: 0 off, 1 F16 warp-specialized (native_ws_kernel), 2 INT8 TC warp-specialized (native_ws_i8_kernel)
+    int occ_ws_gu[kNtSlots] = {}, occ_ws_d[kNtSlots] = {};   // per-format WS=2 occupancy (typically 2 blocks/SM on sm_89)
 #if !defined(__HIPCC__)
     bool q50 = false;   // sm_80+ with STRATA_PF_FUSED_Q50=1: the Q5_0 down kernels are set up (opt-in, phase 4 step 1)
     int occ_q50 = 1;    // their blocks per multiprocessor (kept apart, so the other formats' grids do not change)
@@ -2806,21 +3173,28 @@ int tq_env() {
     return v;
 }
 [[maybe_unused]] bool kq_on();   // STRATA_PF_FUSED_KQ (below): the HIP builds' reading of the switch (the CUDA builds decide in dev_info with fused_tile::kq_takes)
-template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup_ww(int& occ) {
+template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false, bool DM16 = false> bool setup_ww_one(int& occ) {
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16>) != cudaSuccess || fa.ptxVersion < 75) return false;
+    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16, DM16>) != cudaSuccess || fa.ptxVersion < 75) return false;
     const size_t sm = smem_bytes(T, WW, host_astages(), NT, F16, GU);
     {   // the block's shared memory on the card as the code sees it (STRATA_EMULATE_CC=75 on a bigger card: 64 KB, so the Turing set-up does not accept what a real Turing card refuses)
         int dev = 0, optin = 0;
         cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && sm > (size_t) strata::smem_optin_of(optin)) return false;
     }
-    if (cudaFuncSetAttribute(native_kernel<T, GU, WW, NT, F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
+    if (cudaFuncSetAttribute(native_kernel<T, GU, WW, NT, F16, DM16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
         return false;
     int o = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel<T, GU, WW, NT, F16>, NT, sm) != cudaSuccess || o < 1)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel<T, GU, WW, NT, F16, DM16>, NT, sm) != cudaSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
+    return true;
+}
+template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup_ww(int& occ) {
+    if (!setup_ww_one<T, GU, WW, NT, F16, false>(occ)) return false;
+    if constexpr (!GU) {
+        if (!setup_ww_one<T, false, WW, NT, F16, true>(occ)) return false;
+    }
     return true;
 }
 template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(occ) && setup_ww<T, GU, 2>(occ); }
@@ -2845,23 +3219,62 @@ bool nt256_requested() {
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_NT"); return v != nullptr && std::atoi(v) == 256; }();
     return on || f16c_requested();
 }
-bool ws_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_WS"); return v != nullptr && v[0] == '1'; }();
-    return on;
+int ws_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_WS");
+        if (v == nullptr || v[0] == '\0') return 0;
+        const int m = std::atoi(v);
+        return (m == 1 || m == 2 || m == 3) ? m : 0;
+    }();
+    return mode;
 }
-template <int T, bool GU> bool setup_ws() {
+template <int T, bool GU, bool DM16 = false> bool setup_ws_one() {
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, native_ws_kernel<T, GU>) != cudaSuccess || fa.ptxVersion < 80) return false;
-    const size_t sm = ws_smem_bytes(T);
+    if (cudaFuncGetAttributes(&fa, native_ws_kernel<T, GU, DM16>) != cudaSuccess || fa.ptxVersion < 80) return false;
+    const size_t sm = ws_smem_bytes(T, GU);
     {
         int dev = 0, optin = 0;
         cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && sm > (size_t) strata::smem_optin_of(optin)) return false;
     }
-    if (cudaFuncSetAttribute(native_ws_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
+    if (cudaFuncSetAttribute(native_ws_kernel<T, GU, DM16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
         return false;
     int o = 0;
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_ws_kernel<T, GU>, WS_THREADS, sm) == cudaSuccess && o >= 1;
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_ws_kernel<T, GU, DM16>, WS_THREADS, sm) == cudaSuccess && o >= 1;
+}
+template <int T, bool GU> bool setup_ws() {
+    if (!setup_ws_one<T, GU, false>()) return false;
+    if constexpr (!GU) {
+        if (!setup_ws_one<T, false, true>()) return false;
+    }
+    return true;
+}
+template <int T, bool GU, bool DM16 = false> bool setup_ws_i8_one(int& occ) {
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, native_ws_i8_kernel<T, GU, DM16>) != cudaSuccess || fa.ptxVersion < 80) return false;
+    const size_t sm = ws_i8_smem_bytes(T, GU);
+    {
+        int dev = 0, optin = 0;
+        cudaGetDevice(&dev);
+        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && sm > (size_t) strata::smem_optin_of(optin)) return false;
+    }
+    if (cudaFuncSetAttribute(native_ws_i8_kernel<T, GU, DM16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
+        return false;
+    int o = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_ws_i8_kernel<T, GU, DM16>, WS_I8_THREADS, sm) != cudaSuccess || o < 1)
+        return false;
+    occ = std::min(occ, o);
+    return true;
+}
+template <int T, bool GU> bool setup_ws_i8(DevInfo& d) {
+    int o = 1 << 20;
+    if (!setup_ws_i8_one<T, GU, false>(o)) return false;
+    if constexpr (!GU) {
+        if (!setup_ws_i8_one<T, false, true>(o)) return false;
+    }
+    const int s = nt_slot(T);
+    if (s >= 0) (GU ? d.occ_ws_gu[s] : d.occ_ws_d[s]) = o;
+    return true;
 }
 template <int T, bool GU> bool setup_nt(int& occ) {
     return f16c_requested() ? setup_ww<T, GU, 2, 256, true>(occ) : setup_ww<T, GU, 2, 256>(occ);
@@ -3079,12 +3492,20 @@ const DevInfo& dev_info() {
         d.occ_nt = ok2 ? o2 : 0;
         if (!ok2) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_NT=256 is not available here\n");
     }
-    if (d.ok && ws_requested()) {
-        d.ws = setup_ws<T_IQ2_XXS, true>() && setup_ws<T_IQ2_XS, true>() && setup_ws<T_IQ2_S, true>() &&
-               setup_ws<T_IQ3_XXS, true>() && setup_ws<T_IQ3_S, true>() && setup_ws<T_IQ4_XS, true>() &&
-               setup_ws<T_Q2_0, false>() && setup_ws<T_IQ4_NL, false>() &&
-               (!d.q2n || setup_ws<T_Q2_0, true>());   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
-        if (!d.ws) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_WS=1 is not available here\n");
+    if (d.ok && (ws_mode() == 1 || ws_mode() == 3)) {
+        const bool ok_ws = setup_ws<T_IQ2_XXS, true>() && setup_ws<T_IQ2_XS, true>() && setup_ws<T_IQ2_S, true>() &&
+                           setup_ws<T_IQ3_XXS, true>() && setup_ws<T_IQ3_S, true>() && setup_ws<T_IQ4_XS, true>() &&
+                           setup_ws<T_Q2_0, false>() && setup_ws<T_IQ4_NL, false>() &&
+                           (!d.q2n || setup_ws<T_Q2_0, true>());   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
+        d.ws = ok_ws ? ws_mode() : 0;
+        if (!d.ws) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_WS=%d is not available here\n", ws_mode());
+    } else if (d.ok && ws_mode() == 2) {
+        const bool ok_ws = setup_ws_i8<T_IQ2_XXS, true>(d) && setup_ws_i8<T_IQ2_XS, true>(d) && setup_ws_i8<T_IQ2_S, true>(d) &&
+                           setup_ws_i8<T_IQ3_XXS, true>(d) && setup_ws_i8<T_IQ3_S, true>(d) && setup_ws_i8<T_IQ4_XS, true>(d) &&
+                           setup_ws_i8<T_Q2_0, false>(d) && setup_ws_i8<T_IQ4_NL, false>(d) &&
+                           (!d.q2n || setup_ws_i8<T_Q2_0, true>(d));   // (the Q2_0 gate/up of STRATA_PF_FUSED_Q2N=1 too)
+        d.ws = ok_ws ? 2 : 0;
+        if (!d.ws) std::fprintf(stderr, "prefill fused experts (native): STRATA_PF_FUSED_WS=2 is not available here\n");
     }
     cudaGetLastError();
 #endif
@@ -3309,27 +3730,54 @@ int host_astages() { return ASTAGES; }   // (#2145 defines it for CUDA above; HI
 #endif
 template <int T, bool GU>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
-            const int32_t* src, void* out, float* dm, cudaStream_t s) {
+            const int32_t* src, void* out, float* dm, cudaStream_t s, bool dm16 = false) {
     const uint8_t* a = (const uint8_t*) act;
     uint8_t* o = (uint8_t*) out;
+#if !defined(__HIPCC__)
+    if constexpr (!GU) {
+        if (dm16) {
+            if (ww == 4) native_kernel<T, false, 4, THREADS, false, true><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, false), s>>>(b, g, tb, a, src, o, dm);
+            else native_kernel<T, false, 2, THREADS, false, true><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, false), s>>>(b, g, tb, a, src, o, dm);
+            return;
+        }
+    }
+#else
+    (void) dm16;
+#endif
     if (ww == 4) native_kernel<T, GU, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
     else native_kernel<T, GU, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
 }
-// the NT = 256 kernels (WW 2), their F16 form (STRATA_PF_FUSED_F16) or the warp-specialized kernel (ws:
-// STRATA_PF_FUSED_WS)
+// the NT = 256 kernels (WW 2), their F16 form (STRATA_PF_FUSED_F16) or the warp-specialized kernels (ws:
+// 1 = STRATA_PF_FUSED_WS=1 F16, 2 = STRATA_PF_FUSED_WS=2 INT8 TC)
 template <int T, bool GU>
-void launch(bool ws, unsigned grid, const WsBatch& b, const NativeGeom& g, const Tables& tb, const void* act,
-            const int32_t* src, void* out, float* dm, cudaStream_t s) {
+void launch_nt(int ws, unsigned grid, const WsBatch& b, const NativeGeom& g, const Tables& tb, const void* act,
+               const int32_t* src, void* out, float* dm, cudaStream_t s, bool dm16 = false) {
     const uint8_t* a = (const uint8_t*) act;
     uint8_t* o = (uint8_t*) out;
-#if !defined(__HIPCC__)   // (native_ws_kernel and the F16 path are CUDA only; d.ws is never set on HIP)
-    if (ws)
-        native_ws_kernel<T, GU><<<grid, WS_THREADS, ws_smem_bytes(T), s>>>(b, g, tb, a, src, o, dm);
+#if !defined(__HIPCC__)   // (native_ws_kernel, native_ws_i8_kernel and the F16 path are CUDA only; d.ws is never set on HIP)
+    if constexpr (!GU) {
+        if (dm16) {
+            if (ws == 2)
+                native_ws_i8_kernel<T, false, true><<<grid, WS_I8_THREADS, ws_i8_smem_bytes(T, false), s>>>(b, g, tb, a, src, o, dm);
+            else if (ws == 1)
+                native_ws_kernel<T, false, true><<<grid, WS_THREADS, ws_smem_bytes(T, false), s>>>(b, g, tb, a, src, o, dm);
+            else if (f16c_requested())
+                native_kernel<T, false, 2, 256, true, true><<<grid, 256, smem_bytes(T, 2, host_astages(), 256, true, false), s>>>(b, g, tb, a, src, o, dm);
+            else
+                native_kernel<T, false, 2, 256, false, true><<<grid, 256, smem_bytes(T, 2, host_astages(), 256, false, false), s>>>(b, g, tb, a, src, o, dm);
+            return;
+        }
+    }
+    if (ws == 2)
+        native_ws_i8_kernel<T, GU, false><<<grid, WS_I8_THREADS, ws_i8_smem_bytes(T, GU), s>>>(b, g, tb, a, src, o, dm);
+    else if (ws == 1)
+        native_ws_kernel<T, GU, false><<<grid, WS_THREADS, ws_smem_bytes(T, GU), s>>>(b, g, tb, a, src, o, dm);
     else if (f16c_requested())
         native_kernel<T, GU, 2, 256, true><<<grid, 256, smem_bytes(T, 2, host_astages(), 256, true, GU), s>>>(b, g, tb, a, src, o, dm);
     else
 #else
     (void) ws;
+    (void) dm16;
 #endif
     native_kernel<T, GU, 2, 256><<<grid, 256, smem_bytes(T, 2, host_astages(), 256, false, GU), s>>>(b, g, tb, a, src, o, dm);
 }
@@ -3951,6 +4399,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww_gu)), (int64_t) d.sms * d.occ);
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww_d)), (int64_t) d.sms * d.occ);
 #if !defined(__HIPCC__)   // (a HIP build returns above; no K-quant instance of native_kernel in its code objects)
+    const bool dm16 = g_dm16_want;
     if (g.gu_type == T_NVFP4) {   // the NVFP4 / NVFP4 pair (native_supported); its own occupancy; the per-expert scales are applied inside the kernels
         if (g.d_type != T_NVFP4) {
             std::fprintf(stderr, "prefill fused experts (native): NVFP4 gate/up with down type %d is not covered here\n", g.d_type);
@@ -3958,8 +4407,9 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
         const unsigned n_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww_gu)), (int64_t) d.sms * d.occ_nvfp4_gu);
         const unsigned n_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww_d)), (int64_t) d.sms * d.occ_nvfp4_d);
+        g_dm16_used = dm16;
         launch<T_NVFP4, true>(ww_gu, n_gu, b, g, tb, xa, src, ha, nullptr, s);
-        launch<T_NVFP4, false>(ww_d, n_d, b, g, tb, ha, src, nullptr, dm, s);
+        launch<T_NVFP4, false>(ww_d, n_d, b, g, tb, ha, src, nullptr, dm, s, dm16);
         ck(cudaGetLastError(), "experts_native");
         return;
     }
@@ -3970,20 +4420,24 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
             std::exit(1);
         }
+        g_dm16_used = dm16;
         if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(ww_gu, k_gu, b, g, tb, xa, src, ha, nullptr, s);
         else launch<T_Q5_K, true>(ww_gu, k_gu, b, g, tb, xa, src, ha, nullptr, s);
         dbg_sync(s, "gate/up", b, g.gu_type, g.d_type, n, n_expert, ww_gu, k_gu);
         if (g.d_type == T_Q8_0) {   // (A2) its own occupancy
             const unsigned k8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww_d)), (int64_t) d.sms * d.occ_kq8);
-            launch<T_Q8_0, false>(ww_d, k8, b, g, tb, ha, src, nullptr, dm, s);
+            launch<T_Q8_0, false>(ww_d, k8, b, g, tb, ha, src, nullptr, dm, s, dm16);
             dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww_d, k8);
         } else {
-            launch<T_Q5_1, false>(ww_d, k_d, b, g, tb, ha, src, nullptr, dm, s);
+            launch<T_Q5_1, false>(ww_d, k_d, b, g, tb, ha, src, nullptr, dm, s, dm16);
             dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww_d, k_d);
         }
         ck(cudaGetLastError(), "experts_native");
         return;
     }
+    g_dm16_used = dm16;
+#else
+    constexpr bool dm16 = false;
 #endif
     switch (g.gu_type) {
         case T_IQ2_XXS: launch<T_IQ2_XXS, true>(ww_gu, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
@@ -4012,68 +4466,124 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #endif
         default: launch<T_IQ4_XS, true>(ww_gu, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
     }
-    if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww_d, g_d, b, g, tb, ha, src, nullptr, dm, s);
+    if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww_d, g_d, b, g, tb, ha, src, nullptr, dm, s, dm16);
 #if !defined(__HIPCC__)   // (a HIP build returns above; no Q5_0 instance of native_kernel in its code objects)
     else if (g.d_type == T_Q5_0) {   // STRATA_PF_FUSED_Q50=1 (d_covered_on checked d.q50 above); its own occupancy
         const unsigned g_q = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww_d)), (int64_t) d.sms * d.occ_q50);
-        launch<T_Q5_0, false>(ww_d, g_q, b, g, tb, ha, src, nullptr, dm, s);
+        launch<T_Q5_0, false>(ww_d, g_q, b, g, tb, ha, src, nullptr, dm, s, dm16);
     } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
         const unsigned g8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww_d)), (int64_t) d.sms * d.occ_kq8);
-        launch<T_Q8_0, false>(ww_d, g8, b, g, tb, ha, src, nullptr, dm, s);
+        launch<T_Q8_0, false>(ww_d, g8, b, g, tb, ha, src, nullptr, dm, s, dm16);
     } else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T) {   // STRATA_PF_FUSED_TQ=1 (d_covered_on checked d.tq above); their own occupancy
         if (g_rot_on) {   // a folded down (set_down_rotation): the FP32 H rows of this call's experts (in dm), rotated and quantized into ha
             const int64_t nw = n * (D_ROWS_K / 128);
             rot_quant_h_kernel<<<blocks(nw, 8), 256, 0, s>>>(dm, tb.off, b.e0, b.e1, n, g_rot_signs, (uint8_t*) ha);
         }
         const unsigned gt = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww_d)), (int64_t) d.sms * d.occ_tq_d);
-        if (g.d_type == T_TQK7) launch<T_TQK7, false>(ww_d, gt, b, g, tb, ha, src, nullptr, dm, s);
-        else launch<T_TQ2_T, false>(ww_d, gt, b, g, tb, ha, src, nullptr, dm, s);
+        if (g.d_type == T_TQK7) launch<T_TQK7, false>(ww_d, gt, b, g, tb, ha, src, nullptr, dm, s, dm16);
+        else launch<T_TQ2_T, false>(ww_d, gt, b, g, tb, ha, src, nullptr, dm, s, dm16);
     }
 #endif
-    else launch<T_IQ4_NL, false>(ww_d, g_d, b, g, tb, ha, src, nullptr, dm, s);
+    else launch<T_IQ4_NL, false>(ww_d, g_d, b, g, tb, ha, src, nullptr, dm, s, dm16);
     dbg_sync(s, "gate/up + down", b, g.gu_type, g.d_type, n, n_expert, ww_d, g_d);
     ck(cudaGetLastError(), "experts_native");
 }
 
-bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws; }
+bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws != 0; }
 
 namespace {
 void experts_native_nt_launch(const WsBatch& b, const DevInfo& d, const NativeGeom& g, int n_expert, int64_t n,
                               const void* scratch, const void* xa, const int32_t* src, void* ha, float* dm,
-                              cudaStream_t s) {
+                              cudaStream_t s, bool dm16) {
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
-    // WW 2 (128 x 64 items), as many blocks as are resident per format (the WS kernel: one a multiprocessor)
+    // WW 2 (128 x 64 items), as many blocks as are resident per format (WS=1: 1/SM; WS=2 / NT=256: per-format occ, typically 2/SM)
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    const bool ws = d.ws;
+    const int ws = d.ws;
     const int s_gu = nt_slot(g.gu_type), s_d = nt_slot(g.d_type);
-    const int occ_gu = ws ? 1 : (s_gu >= 0 && d.occ_nt_gu[s_gu] > 0 ? d.occ_nt_gu[s_gu] : d.occ_nt);
-    const int occ_d = ws ? 1 : (s_d >= 0 && d.occ_nt_d[s_d] > 0 ? d.occ_nt_d[s_d] : d.occ_nt);
+    const int occ_gu = ws == 1 ? 1
+                     : ws == 2 ? (s_gu >= 0 && d.occ_ws_gu[s_gu] > 0 ? d.occ_ws_gu[s_gu] : 1)
+                               : (s_gu >= 0 && d.occ_nt_gu[s_gu] > 0 ? d.occ_nt_gu[s_gu] : d.occ_nt);
+    const int occ_d  = ws == 1 ? 1
+                     : ws == 2 ? (s_d >= 0 && d.occ_ws_d[s_d] > 0 ? d.occ_ws_d[s_d] : 1)
+                               : (s_d >= 0 && d.occ_nt_d[s_d] > 0 ? d.occ_nt_d[s_d] : d.occ_nt);
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(2)), (int64_t) d.sms * occ_gu);
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms * occ_d);
-    switch (g.gu_type) {
-        case T_IQ2_XXS: launch<T_IQ2_XXS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
-        case T_IQ2_XS: launch<T_IQ2_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
-        case T_IQ2_S: launch<T_IQ2_S, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
-        case T_IQ3_XXS: launch<T_IQ3_XXS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
-        case T_IQ3_S: launch<T_IQ3_S, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
-        case T_Q2_0: launch<T_Q2_0, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
-        default: launch<T_IQ4_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+#if !defined(__HIPCC__)
+    if (ws == 3) {
+        // Hybrid dispatch tuned for sm_89 Ada: WS=1 (F16 TC) wins on 2-bit formats (IQ2_S/XXS/XS, Q2_0),
+        // while NT=512 INT8 TC (native_kernel, staged WW=2) wins by 12-15% on IQ3_XXS/IQ3_S/IQ4_XS GU and IQ4_NL Down.
+        const bool gu_ws = (g.gu_type == T_IQ2_S || g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_Q2_0);
+        const bool d_ws = (g.d_type == T_Q2_0);
+        if (gu_ws) {
+            const unsigned g_ws_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(2)), (int64_t) d.sms);
+            switch (g.gu_type) {
+                case T_IQ2_XXS: launch_nt<T_IQ2_XXS, true>(1, g_ws_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+                case T_IQ2_XS: launch_nt<T_IQ2_XS, true>(1, g_ws_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+                case T_IQ2_S: launch_nt<T_IQ2_S, true>(1, g_ws_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+                default: launch_nt<T_Q2_0, true>(1, g_ws_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+            }
+        } else {
+            const bool staged_gu = sw_on(g.gu_type, true);
+            for (int e = b.e0; e < b.e1; e += kMaxBatch) {
+                Batch sub;
+                sub.e0 = e;
+                sub.e1 = std::min(b.e1, e + kMaxBatch);
+                std::copy(b.blob + (e - b.e0), b.blob + (sub.e1 - b.e0), sub.blob);
+                const int ww_gu = launch_ww(sub, g, n, n_expert, staged_gu, false, 0);
+                const unsigned g_n_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww_gu)), (int64_t) d.sms * d.occ);
+                switch (g.gu_type) {
+                    case T_IQ3_XXS: launch<T_IQ3_XXS, true>(ww_gu, g_n_gu, sub, g, tb, xa, src, ha, nullptr, s); break;
+                    case T_IQ3_S: launch<T_IQ3_S, true>(ww_gu, g_n_gu, sub, g, tb, xa, src, ha, nullptr, s); break;
+                    default: launch<T_IQ4_XS, true>(ww_gu, g_n_gu, sub, g, tb, xa, src, ha, nullptr, s); break;
+                }
+            }
+        }
+        if (d_ws) {
+            const unsigned g_ws_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(2)), (int64_t) d.sms);
+            launch_nt<T_Q2_0, false>(1, g_ws_d, b, g, tb, ha, src, nullptr, dm, s, dm16);
+        } else {
+            const bool staged_d = sw_on(g.d_type, false);
+            for (int e = b.e0; e < b.e1; e += kMaxBatch) {
+                Batch sub;
+                sub.e0 = e;
+                sub.e1 = std::min(b.e1, e + kMaxBatch);
+                std::copy(b.blob + (e - b.e0), b.blob + (sub.e1 - b.e0), sub.blob);
+                const int ww_d = launch_ww(sub, g, n, n_expert, staged_d, false, 0);
+                const unsigned g_n_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww_d)), (int64_t) d.sms * d.occ);
+                launch<T_IQ4_NL, false>(ww_d, g_n_d, sub, g, tb, ha, src, nullptr, dm, s, dm16);
+            }
+        }
+        return;
     }
-    if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s);
-    else launch<T_IQ4_NL, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s);
+#endif
+    switch (g.gu_type) {
+        case T_IQ2_XXS: launch_nt<T_IQ2_XXS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+        case T_IQ2_XS: launch_nt<T_IQ2_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+        case T_IQ2_S: launch_nt<T_IQ2_S, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+        case T_IQ3_XXS: launch_nt<T_IQ3_XXS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+        case T_IQ3_S: launch_nt<T_IQ3_S, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+        case T_Q2_0: launch_nt<T_Q2_0, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+        default: launch_nt<T_IQ4_XS, true>(ws, g_gu, b, g, tb, xa, src, ha, nullptr, s, false); break;
+    }
+    if (g.d_type == T_Q2_0) launch_nt<T_Q2_0, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s, dm16);
+    else launch_nt<T_IQ4_NL, false>(ws, g_d, b, g, tb, ha, src, nullptr, dm, s, dm16);
 }
 }  // namespace
 
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
+    g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
     // (no Q5_0 / K-quant / Q5_1 form of the NT = 256 kernels: native_supported keeps those layers off this path)
     const bool q50 = g.d_type == T_Q5_0 || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K || g.d_type == T_Q5_1 || g.d_type == T_Q8_0 ||
                      is_tq(g.gu_type) || is_tq(g.d_type) || g.gu_type == T_NVFP4;
+    const bool dm16 = g_dm16_want;
+    g_dm16_used = dm16;
 #else
     constexpr bool q50 = false;
+    constexpr bool dm16 = false;
 #endif
     if ((d.occ_nt <= 0 && !d.ws) || !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d) || q50) {
         std::fprintf(stderr, "prefill fused experts (native, NT = 256): types %d / %d are not covered here\n", g.gu_type,
@@ -4082,14 +4592,14 @@ void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64
     }
     const cudaStream_t s = (cudaStream_t) stream;
 #if STRATA_PF_WIDE_PARAMS
-    experts_native_nt_launch(b, d, g, n_expert, n, scratch, xa, src, ha, dm, s);
+    experts_native_nt_launch(b, d, g, n_expert, n, scratch, xa, src, ha, dm, s, dm16);
 #else
     for (int e = b.e0; e < b.e1; e += kMaxBatch) {
         Batch sub;
         sub.e0 = e;
         sub.e1 = std::min(b.e1, e + kMaxBatch);
         std::copy(b.blob + (e - b.e0), b.blob + (sub.e1 - b.e0), sub.blob);
-        experts_native_nt_launch(sub, d, g, n_expert, n, scratch, xa, src, ha, dm, s);
+        experts_native_nt_launch(sub, d, g, n_expert, n, scratch, xa, src, ha, dm, s, dm16);
     }
 #endif
     ck(cudaGetLastError(), "experts_native (NT = 256)");

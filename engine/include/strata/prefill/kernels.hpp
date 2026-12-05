@@ -32,6 +32,11 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
+/// Fused gr_write_norm_rs + next half's hc_inject projection ([T, D] BF16 xn16 x [HC, D]^T BF16 w_inj_next -> [T, HC]
+/// FP32 inj_out): avoids re-reading xn16 from DRAM for the tiny 4-output inject GEMM. `inj_out` must not alias `inj`.
+void gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                             float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx,
+                             const uint16_t* w_inj_next, float* inj_out);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
@@ -87,6 +92,9 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 /// either.  Declared here for the CUDA build; the SYCL tree keeps its own recurrence and does not reference it.
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream);
+/// CUDA: returns the minimum chunk size T (128) for which gdn_recurrence is guaranteed to run the split tensor-core
+/// scan with fused output norm (writing y16 directly without touching FP32 `y`), or 0 when not active.
+int64_t gdn_tc_fused_norm_min_t();
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
@@ -116,6 +124,9 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const floa
 /// moe_combine with the expert rows as FP16 (2,560 halves a row, fused::dm_f16_used()); shared and bo 16-byte aligned.
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
                    void* stream);
+/// CUDA: moe_combine with the expert rows as BF16 (2,560 uint16_t BF16 a row, fused::dm_f16_used()); Dm16, shared and bo 16-byte aligned.
+void moe_combine_bf16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
+                      void* stream);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
 void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream);

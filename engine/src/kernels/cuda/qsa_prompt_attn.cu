@@ -1156,29 +1156,49 @@ __device__ __forceinline__ void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uin
 // v3's shared memory: ONE stage of K and one of V per warp (a warp gathers and reads only its own 64-dim slices, so
 // reusing a buffer needs only that warp's own order): K(c + 1) is gathered while the block runs softmax(c) and
 // p.v(c), V(c + 1) while it runs q.k(c + 1) and softmax(c + 1); and only the 12 real head rows of the partial sums
-// and p.  25.5 KB instead of v2's 45.6 KB: three blocks an SM instead of two (one block an SM ran 1.54x slower than
-// two - this kernel waits on latency, not on its MMAs).
+// and p.  `p` aliases `part[0]` (every thread reads part[0..3] into registers before writing p, and a barrier at the
+// end of each chunk ensures all warps finish reading p before the next chunk writes part[0]): 23,936 B instead of
+// 25,520 B, so four blocks fit an SM's 99 KB on sm_86 / sm_89 / sm_120 (4 * 23,936 = 95,744 <= 101,376 B).
 struct Smem3 {
     int8_t kv[4][2][CH2][64];   // warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by the cell
     float sc[4][2][CH2];        // warp, K/V scale of the cell for the warp's group
-    float part[4][G][CH2 + 1];  // q.k per dim group (the 12 head rows)
-    float p[G][CH2 + 1];
+    union {
+        float part[4][G][CH2 + 1];  // q.k per dim group (the 12 head rows)
+        float p[G][CH2 + 1];        // softmax probabilities, written over part[0] after part[0..3] are read
+    };
     float alpha[16];
     float lsum[16];
     float mrow[16];
 };
 
+inline int page_shift_of(int page_size) {
+    if (page_size <= 0 || (page_size & (page_size - 1)) != 0) return -1;
+    int sh = 0;
+    while ((1 << sh) < page_size) ++sh;
+    return sh;
+}
+
+template <bool GATED = false>
+#if !defined(__HIPCC__)
+__global__ void __launch_bounds__(THREADS, 4) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
+#else
 __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
+#endif
                                                                       const int32_t* __restrict__ ids,
                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
-                                                                      int page_size, float scale_log2,
-                                                                      float* __restrict__ attn, int cap) {
+                                                                      int page_size, int page_shift, float scale_log2,
+                                                                      float* __restrict__ attn, int cap,
+                                                                      const float* __restrict__ qf = nullptr,
+                                                                      uint16_t* __restrict__ o16 = nullptr,
+                                                                      int64_t ld16 = 0) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3& S = *reinterpret_cast<Smem3*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
-    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATED) {
+        attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    }
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -1229,11 +1249,16 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     }
 
     const int n_chunks = (n + CH2 - 1) / CH2;
+    const int page_mask = page_shift >= 0 ? ((1 << page_shift) - 1) : 0;
     auto cell_of = [&](int c) -> int { return c < n ? __ldg(ids + c) : -1; };
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
-        const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
+        const int pg_idx = page_shift >= 0 ? (cell >> page_shift) : (cell / page_size);
+        const int pg_off = page_shift >= 0 ? (cell & page_mask) : (cell % page_size);
+        const long long page = (long long) __ldg(p.page_table + pg_idx);
+        if (page < 0) return -1;
+        const long long base = page * n_kv_heads + kvh;
+        return (page_shift >= 0 ? (base << page_shift) : (base * page_size)) + pg_off;
     };
     // this warp's 64-dim slice of K (kv = 0) or V (1) of the chunk whose rows the lanes hold, and the cells' scales
     auto issue = [&](long long r, int kv) {
@@ -1399,6 +1424,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
         }
         r_nxt = row_of(cell_nn);
         cell_nn = cell_of((ci + 3) * CH2 + lane);
+        // S.p aliases S.part[0]: all warps must finish reading S.p in this chunk before warp 0 writes S.part[0] next chunk
+        if (more) __syncthreads();
     }
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = gid + 8 < G ? S.lsum[gid + 8] : 0.0f;
@@ -1406,43 +1433,69 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
 #pragma unroll
     for (int j = 0; j < 8; ++j) {   // column 2 * tig is dim 16 * tig + j, column 2 * tig + 1 dim 16 * tig + 8 + j
         const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-        attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
-        attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
-        if (gid + 8 < G) {
-            attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
-            attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+        if constexpr (GATED) {
+            const int h0 = kvh * G + gid;
+            const size_t qf_base0 = (size_t) qi * n_head * 2 * HD + (size_t) h0 * 2 * HD + HD;
+            const size_t o_base0 = (size_t) qi * ld16 + (size_t) h0 * HD;
+            const float g00 = __ldg(qf + qf_base0 + d0);
+            const float g01 = __ldg(qf + qf_base0 + d1);
+            o16[o_base0 + d0] = __half_as_ushort(__float2half_rn((acc[j][0] * i0) * (1.0f / (1.0f + expf(-g00)))));
+            o16[o_base0 + d1] = __half_as_ushort(__float2half_rn((acc[j][1] * i0) * (1.0f / (1.0f + expf(-g01)))));
+            if (gid + 8 < G) {
+                const int h1 = h0 + 8;
+                const size_t qf_base1 = (size_t) qi * n_head * 2 * HD + (size_t) h1 * 2 * HD + HD;
+                const size_t o_base1 = (size_t) qi * ld16 + (size_t) h1 * HD;
+                const float g10 = __ldg(qf + qf_base1 + d0);
+                const float g11 = __ldg(qf + qf_base1 + d1);
+                o16[o_base1 + d0] = __half_as_ushort(__float2half_rn((acc[j][2] * i1) * (1.0f / (1.0f + expf(-g10)))));
+                o16[o_base1 + d1] = __half_as_ushort(__float2half_rn((acc[j][3] * i1) * (1.0f / (1.0f + expf(-g11)))));
+            }
+        } else {
+            attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
+            attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
+            if (gid + 8 < G) {
+                attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
+                attn[(size_t) (gid + 8) * HD + d1] = acc[j][3] * i1;
+            }
         }
     }
 }
 
+template <bool GATED = false>
 bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+                 const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0) {
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem3);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        // the shared-memory side of the L1 split as large as it goes, so three blocks fit an SM
-        cudaFuncSetAttribute(prompt_attn_i8v3_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        // the shared-memory side of the L1 split as large as it goes, so four blocks fit an SM on sm_86/sm_89/sm_120
+        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         attr[dev] = true;
     }
+    const int page_shift = page_shift_of((int) s.page_size);
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8v3_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8v3_kernel<GATED><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
-            (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
+            (int) s.page_size, page_shift, scale_log2,
+            GATED ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
+            GATED ? qf + (size_t) q0 * s.n_head * 2 * HD : nullptr,
+            GATED ? o16 + (size_t) q0 * ld16 : nullptr,
+            GATED ? ld16 : 0);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prompt_attn_batch (v3): %s\n", cudaGetErrorString(e));
+        std::fprintf(stderr, "qsa_prompt_attn_batch (v3%s): %s\n", GATED ? " gated" : "", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -2483,6 +2536,40 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
+#elif !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const bool gate_fuse_off = [] {
+        const char* e = std::getenv("STRATA_QSA_GATE_FUSE");
+        return e != nullptr && e[0] == '0';
+    }();
+    if (gate_fuse_off || n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
+    if (qsa_pools_fp8(pools) || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr ||
+        pools.v_scale == nullptr || pools.k_q4 != nullptr || pools.v_q4 != nullptr || s.head_dim != HD ||
+        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
+        return false;
+    static const bool v1 = std::getenv("STRATA_PROMPT_ATTN_V1") != nullptr;
+    if (v1) return false;
+    static int cc[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cc[dev] == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        const char* w = std::getenv("STRATA_QSA_WARP");
+        const int real_cc = strata::cc_of(major, minor);
+        cc[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
+    }
+    if (cc[dev] < 80) return false;
+    if (g_pa_imma < 0) {
+        const char* v = std::getenv("STRATA_PROMPT_ATTN_IMMA");
+        g_pa_imma = v == nullptr ? 2 : (v[0] == '1' ? 1 : 0);
+    }
+    if (!(g_pa_imma == 1 || (g_pa_imma == 2 && strata::prompt_attn_imma_default(false, 80, strata::qwen_defaults_026()))))
+        return false;
+    return launch_i8v3<true>(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
 #else
     (void) q; (void) pools; (void) ids; (void) steps; (void) cap; (void) s; (void) qf; (void) o16; (void) ld16; (void) n_q; (void) stream;
 #endif

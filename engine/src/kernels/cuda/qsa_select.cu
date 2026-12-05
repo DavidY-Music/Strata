@@ -710,7 +710,9 @@ constexpr int TK_PER_MAX = 66;
 constexpr int TK_PER_MAX = TK_PER;
 #endif
 
+template <int NT = TK_T>
 __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
+    constexpr int NWARPS = NT / 32;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     int x = v;
 #pragma unroll
@@ -721,15 +723,15 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     if (lane == 31) s_warp[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = s_warp[lane];
+        int w = lane < NWARPS ? s_warp[lane] : 0;
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
             const int y = __shfl_up_sync(0xffffffffu, z, o);
             if (lane >= o) z += y;
         }
-        s_warp[lane] = z - w;               // exclusive per warp
-        if (lane == 31) s_warp[32] = z;     // total
+        if (lane < NWARPS) s_warp[lane] = z - w;    // exclusive per warp
+        if (lane == 31) s_warp[32] = z;             // total
     }
     __syncthreads();
     const int r = s_warp[warp] + x - v;
@@ -738,11 +740,12 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     return r;
 }
 
-template <int PER>
-__global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
-                                                              const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                              int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int hist[TK_T / 32][256];
+template <int PER, int NT = TK_T, int MIN_BLK = 1>
+__global__ void __launch_bounds__(NT, MIN_BLK) block_topk_reg_kernel(const float* __restrict__ scores,
+                                                                     const int32_t* __restrict__ steps,
+                                                                     int64_t max_blocks, int64_t cap,
+                                                                     int32_t* __restrict__ ids) {
+    __shared__ int hist[NT / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
@@ -751,12 +754,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
-        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        for (int64_t j = t; j < n_kv; j += NT) out[j] = (int32_t) j;
         return;
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
+    const int64_t per = (nb + NT - 1) / NT;           // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
@@ -779,7 +782,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         __syncthreads();
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int s = 0;
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
+            for (int w2 = 0; w2 < NT / 32; ++w2) s += hist[w2][t];
             hist[0][t] = s;
         }
         __syncthreads();
@@ -825,12 +828,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         else if (key[j] == thr) eq += w;
     }
     int tot;
-    const int eq_before = block_excl_scan(eq, s_warp, tot);
+    const int eq_before = block_excl_scan<NT>(eq, s_warp, tot);
     int64_t my_eq = eq_budget - eq_before;
     if (my_eq < 0) my_eq = 0;
     if (my_eq > eq) my_eq = eq;
     const int sel = gt + (int) my_eq;
-    int64_t wpos = block_excl_scan(sel, s_warp, tot);
+    int64_t wpos = block_excl_scan<NT>(sel, s_warp, tot);
     int64_t eq_left = my_eq;
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
@@ -2482,6 +2485,24 @@ static bool topk_active_turing_device() {
     }
     return turing;
 }
+
+static bool topk_active_sm89_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static thread_local int cached_device = -1;
+    static thread_local bool sm89 = false;
+    if (dev != cached_device) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        sm89 = (major == 8 && minor == 9);
+        cached_device = dev;
+    }
+    return sm89;
+}
 #endif
 
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -3057,11 +3078,15 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     // Other CUDA devices keep 0.1.32's capacity rule: #337 was measured on RDNA4, and RTX 5070 64K prompts were
     // 1-3% slower. Decode/captured graphs omit the bound and never query the device here.
     static const bool capacity_guard = std::getenv("STRATA_TOPK_CAPACITY_GUARD") != nullptr;
-    // STRATA_TOPK_ACTIVE_ANY=1 (tests): the Turing dispatch on any CUDA card, so qsa_topk_active_parity checks it
-    // on whatever card runs the tests (the kernels are the same on every architecture)
-    static const bool any_card = [] { const char* v = std::getenv("STRATA_TOPK_ACTIVE_ANY"); return v && v[0] == '1'; }();
+    // STRATA_TOPK_ACTIVE_ANY: 1 enables active_blocks bound on any CUDA card; 0 opts out on sm_89; unset enables by
+    // default on sm_89 (Ada Lovelace) and Turing/Volta.
+    static const int any_card_env = [] {
+        const char* v = std::getenv("STRATA_TOPK_ACTIVE_ANY");
+        return v == nullptr || *v == '\0' ? -1 : (v[0] != '0' ? 1 : 0);
+    }();
     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
-                         (any_card || topk_active_turing_device());
+                         (any_card_env == 1 || topk_active_turing_device() ||
+                          (any_card_env < 0 && topk_active_sm89_device()));
 #endif
     const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
@@ -3096,6 +3121,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }();
+    static const bool topk_512 = [] {
+        const char* v = std::getenv("STRATA_TOPK_512");
+        return v == nullptr || v[0] != '0';
+    }();
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
 #if !defined(__HIPCC__)
         if (counted && nq <= TS_MAXQ && reach > 28672 && topk_sample_on()) {   // one read of the scores (below ~115K cells the wide kernel is as fast)
@@ -3105,6 +3134,18 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #endif
         block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else
+#if !defined(__HIPCC__)
+    if (topk_512 && counted && reach <= 512 * 32) {
+        // 512-thread blocks: 3 blocks/SM (100% occupancy on sm_89's 1,536 threads/SM) for PER <= 24 (up to 49K cells),
+        // 2 blocks/SM for PER = 32 (up to 65.5K cells), half the shared histogram (16 KB vs 32 KB); identical ids.
+        if (reach <= 512 * 16)
+            block_topk_reg_kernel<16, 512, 3><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        else if (reach <= 512 * 24)
+            block_topk_reg_kernel<24, 512, 3><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        else
+            block_topk_reg_kernel<32, 512, 2><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    } else
+#endif
     if (reach <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     else
