@@ -118,6 +118,8 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 /// CUDA: returns the minimum chunk size T (128) for which gdn_recurrence is guaranteed to run the split tensor-core
 /// scan with fused output norm (writing y16 directly without touching FP32 `y`), or 0 when not active.
 int64_t gdn_tc_fused_norm_min_t();
+/// CUDA: exact scratch bytes needed by gdn_recurrence_ext's tensor-core scan (`ext_scratch` borrowed from m.region).
+size_t gdn_tc_scratch_bytes();
 /// CUDA: returns true when gdn_recurrence_ext is guaranteed to consume deferred INT32 `z` directly via fused rescale.
 bool gdn_z_i32_ready(int64_t T);
 /// CUDA: gdn_recurrence / gdn_recurrence_state_only borrowing `ext_scratch` (`ext_bytes` bytes, 16-B aligned) for the

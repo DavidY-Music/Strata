@@ -2059,6 +2059,8 @@ uint64_t gdn_set_bytes(size_t T) {
         a2.take<float>(T * ZV, ok);
         a2.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         a2.take<float>(std::min<size_t>(T, (size_t) (y_min - 1)) * ZV, ok);
+        // Guarantee m.gdn_tc_buf inside m.region always fits gdn_recurrence_ext's scratch (zero cudaMalloc).
+        if ((int64_t) T >= y_min) a2.take<uint8_t>(strata::prefill::gdn_tc_scratch_bytes(), ok);
     } else {
         a2.take<float>(T * ZV, ok);
         a2.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);

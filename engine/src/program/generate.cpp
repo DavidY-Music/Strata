@@ -12137,7 +12137,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
-            if (gave > 0 && drive.d.slab.enabled) drive.d.slab.sync_counts(host_res.data(), g.n_expert, xcache.slots());
+            if (gave > 0 && drive.d.slab.enabled) {
+                drive.d.slab.defer_evict.clear();
+                drive.d.slab.purge_range((int32_t) kvg.lo, (int32_t) kvg.top);
+                drive.d.slab.sync_counts(host_res.data(), g.n_expert, xcache.slots());
+            }
         }
         int64_t fresh = 0;
         auto grow_take = [&]() -> strata::core::VmmChunk {
@@ -12228,7 +12232,11 @@ int main(int argc, char** argv) {
             if (gave > 0 &&
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
                 return false;
-            if (gave > 0 && drive.d.slab.enabled) drive.d.slab.sync_counts(host_res.data(), g.n_expert, xcache.slots());
+            if (gave > 0 && drive.d.slab.enabled) {
+                drive.d.slab.defer_evict.clear();
+                drive.d.slab.purge_range((int32_t) bidx.lo, (int32_t) bidx.top);
+                drive.d.slab.sync_counts(host_res.data(), g.n_expert, xcache.slots());
+            }
         }
         auto grow_take = [&]() -> strata::core::VmmChunk {
             if (bidx.spare.empty()) return 0;   // fresh VRAM chunk if cache floor reached
@@ -12988,6 +12996,7 @@ int main(int argc, char** argv) {
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
+            std::vector<std::pair<int32_t, int32_t>> lent_free;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -13025,9 +13034,9 @@ int main(int argc, char** argv) {
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
         if (pf_borrow && d_res != nullptr && xcache.slots() > 0) {
-            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}});
+            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, {}});
             for (auto& st : stages)
-                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}});
+                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, {}});
             // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the
             // 128-slot floor.  The percentage cap is an AUTO-chunk rule and only the auto scan applies it - an
             // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
@@ -21681,6 +21690,13 @@ int main(int argc, char** argv) {
                     srcp->release(i / g.n_expert, i % g.n_expert);
 #endif
                 p.lent.clear();
+                if (!p.lent_free.empty()) {
+                    if (drive.d.slab.enabled)
+                        for (const auto& [cls, s] : p.lent_free)
+                            if (cls >= 0 && (size_t) cls < drive.d.slab.free_slots.size())
+                                drive.d.slab.free_slots[(size_t) cls].push_back(s);
+                    p.lent_free.clear();
+                }
                 p.lent_chunk = 0;
                 return true;
             };
@@ -21690,6 +21706,13 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(p.dev);
                         if (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
                         p.lent_chunk = 0;
+                    }
+                    if (!p.lent_free.empty()) {
+                        if (drive.d.slab.enabled)
+                            for (const auto& [cls, s] : p.lent_free)
+                                if (cls >= 0 && (size_t) cls < drive.d.slab.free_slots.size())
+                                    drive.d.slab.free_slots[(size_t) cls].push_back(s);
+                        p.lent_free.clear();
                     }
                     return true;
                 }
@@ -21896,6 +21919,9 @@ int main(int argc, char** argv) {
                     res_upload();
                     if (drive.d.slab.enabled) {
                         drive.d.slab.defer_evict.clear();
+                        for (PfPart& p : pf_parts)
+                            if (p.cache == &xcache && p.first_now >= 0 && p.lent_chunk > 0)
+                                drive.d.slab.purge_range(p.first_now, (int32_t) xcache.slots(), &p.lent_free);
                         drive.d.slab.sync_counts(host_res.data(), g.n_expert, xcache.slots());
                     }
                 }

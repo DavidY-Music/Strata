@@ -773,6 +773,23 @@ struct ExpertDispatch {
             return true;
         }
 
+        void purge_range(int32_t lo, int32_t hi, std::vector<std::pair<int32_t, int32_t>>* saved = nullptr) {
+            if (!enabled || lo >= hi) return;
+            for (int32_t c = 0; c < (int32_t) free_slots.size(); ++c) {
+                auto& fq = free_slots[(size_t) c];
+                size_t out = 0;
+                for (size_t i = 0; i < fq.size(); ++i) {
+                    const int32_t s = fq[i];
+                    if (s >= lo && s < hi) {
+                        if (saved != nullptr) saved->emplace_back(c, s);
+                    } else {
+                        fq[out++] = s;
+                    }
+                }
+                fq.resize(out);
+            }
+        }
+
         void sync_counts(const int32_t* host_res, int64_t ne, int64_t live_slots) {
             if (!enabled || host_res == nullptr || ne <= 0) return;
             n_expert = (int32_t) ne;

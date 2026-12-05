@@ -4663,14 +4663,21 @@ int64_t gdn_tc_fused_norm_min_t() {
     const size_t optin = (size_t) strata::smem_optin_of(smem);
     if (strata::cc_major_of(major) < 8 || sms < HV || optin < kTcScanSmemSplitNorm || optin >= kTcScanSmem<false>)
         return 0;
-    // Do NOT eagerly cudaMalloc gdn_tc_scratch() (60.3 MB) here — Prefill::bytes_needed(256) runs during
-    // auto_cache sizing BEFORE expert cache allocation, so allocating it here would permanently steal ~30 cache slots.
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (128ull << 20)) {
-        cudaGetLastError();
-        return 0;
-    }
+    // gdn_set_bytes() guarantees m.gdn_tc_buf holds gdn_tc_scratch_bytes() inside the borrowed prefill region for
+    // every T >= kGdnTcMin, so gdn_recurrence_ext never needs a fresh cudaMalloc regardless of free VRAM.
     return kGdnTcMin;
+#else
+    return 0;
+#endif
+}
+size_t gdn_tc_scratch_bytes() {
+#if !defined(__HIPCC__)
+    static const int tc_np = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_NP");
+        const int x = v ? std::atoi(v) : 3;
+        return x == 1 || x == 2 ? x : 3;
+    }();
+    return tc_np == 1 ? kTcScratchBytesNp1 : kTcScratchBytes;
 #else
     return 0;
 #endif
