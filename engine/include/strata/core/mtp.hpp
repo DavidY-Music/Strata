@@ -364,6 +364,19 @@ private:
     bool native_experts_ = false;
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
+    // STRATA_MTP_EXPERT_SLOTS=N (partial-residency expert cache): N hot slots in `experts_` (VRAM), all 512
+    // experts in `experts_host_mapped_` (page-locked device-mapped host RAM), dynamic 512-entry pointer table
+    // `eptr_dev_` read by `mtp_group_eptr` on every CUDA graph replay, and online hotness promotion between rounds.
+    int experts_slots_ = 0;
+    void* experts_host_mapped_ = nullptr;
+    uint8_t* experts_host_dev_ = nullptr;
+    unsigned long long* eptr_dev_ = nullptr;
+    int32_t *h_mtp_ids_ = nullptr, *m_mtp_ids_ = nullptr;
+    std::vector<int32_t> mtp_e2slot_;
+    std::vector<int32_t> mtp_slot2e_;
+    std::vector<uint32_t> mtp_score_;
+    int64_t mtp_cache_rounds_ = 0, mtp_cache_hits_ = 0, mtp_cache_misses_ = 0, mtp_cache_promos_ = 0;
+    void mtp_update_cache(int n_steps);
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
     // (the block itself stays where it is - see experts_lend)
     void* experts_host_ = nullptr;
@@ -408,6 +421,7 @@ private:
     /// and with --pipeline-windows a chain and that stage's window can run on the card at once)
     strata::kernels::GrWorkspace own_gr_;
     uint8_t* xq_ = nullptr;
+    unsigned* qcnt_ = nullptr;   ///< STRATA_QFUSE_HC: n_embd / 32 zeroed counters for fused_gr_read_multi's q8_1 tail
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;

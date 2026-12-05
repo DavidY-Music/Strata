@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace strata::kernels::cpu {
 namespace {
@@ -478,39 +479,99 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
 // 64 weights, interleaved), which ggml-cpu computes with a scalar loop on x86.  This is `row_dot_multi_z` with
 // the block stride of the GGUF layout: the same unpack, the same VNNI dot, the same correction.
 namespace {
+struct alignas(64) PackedQ2Blk {
+    __m512i q;      // 64 int8 activations for block b
+    __m512 scale;   // [scale[2b] x8, scale[2b+1] x8]
+};
+struct alignas(64) PackedQ2Hx {
+    __m512 v;       // masked a[t]->hx[2*b0 .. 2*b0+15]
+};
+
+template <bool Vbmi>
+inline __m512i unpack64_q2_0_fast(const uint8_t* codes, __m512i ctrl, __m512i three) {
+    if constexpr (Vbmi) {
+        const __m128i packed = _mm_loadu_si128((const __m128i*) codes);
+        const __m512i lanes = _mm512_cvtepu16_epi64(packed);
+        return _mm512_and_si512(_mm512_multishift_epi64_epi8(ctrl, lanes), three);
+    } else {
+        (void) ctrl;
+        (void) three;
+        return unpack64_q2_0_sw(codes);
+    }
+}
+
 template <int NT, bool Vbmi>
-inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, float* res, const uint8_t* row_end) {
+inline void q2g_row_multi(const uint8_t* row, const PackedQ2Blk* packed_blk, const PackedQ2Hx* packed_hx,
+                          int nblocks, float* res, const uint8_t* row_end,
+                          __m512i dup, __m512i ctrl, __m512i three) {
+    const __m512i zero_i = _mm512_setzero_si512();
     __m512 acc[NT], corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
-    const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
-    const __m512i dup = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
     constexpr size_t kPfAhead = 1728;   // ~1536-2048 B ahead (96 blocks of 18 B)
-    for (int b0 = 0; b0 < nblocks; b0 += 8) {
+    int b0 = 0;
+    int g = 0;
+    for (; b0 + 8 <= nblocks; b0 += 8, ++g) {
         const uint8_t* blk0 = row + (size_t) b0 * 18;
-        if ((size_t) (row_end - blk0) > kPfAhead + 128) {
+        if ((size_t) (row_end - blk0) > kPfAhead + 64) {
             _mm_prefetch((const char*) (blk0 + kPfAhead), _MM_HINT_T0);
             _mm_prefetch((const char*) (blk0 + kPfAhead + 64), _MM_HINT_T0);
-            _mm_prefetch((const char*) (blk0 + kPfAhead + 128), _MM_HINT_T0);
         }
-        const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
-        const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);
-        alignas(16) uint16_t sc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], blk0 + (size_t) i * 18, 2);
-        const __m512 d8 = _mm512_castps256_ps512(_mm256_cvtph_ps(_mm_load_si128((const __m128i*) sc)));
-        const __m512 dd = _mm512_maskz_mov_ps(m16, _mm512_permutexvar_ps(dup, d8));
-        __m512 p[NT];
+        uint16_t s0, s1, s2, s3, s4, s5, s6, s7;
+        std::memcpy(&s0, blk0 + 0 * 18, 2); std::memcpy(&s1, blk0 + 1 * 18, 2);
+        std::memcpy(&s2, blk0 + 2 * 18, 2); std::memcpy(&s3, blk0 + 3 * 18, 2);
+        std::memcpy(&s4, blk0 + 4 * 18, 2); std::memcpy(&s5, blk0 + 5 * 18, 2);
+        std::memcpy(&s6, blk0 + 6 * 18, 2); std::memcpy(&s7, blk0 + 7 * 18, 2);
+        const uint64_t lo64 = (uint64_t) s0 | ((uint64_t) s1 << 16) | ((uint64_t) s2 << 32) | ((uint64_t) s3 << 48);
+        const uint64_t hi64 = (uint64_t) s4 | ((uint64_t) s5 << 16) | ((uint64_t) s6 << 32) | ((uint64_t) s7 << 48);
+        const __m256 d8_256 = _mm256_cvtph_ps(_mm_set_epi64x((long long) hi64, (long long) lo64));
+        alignas(32) float df[8];
+        _mm256_store_ps(df, d8_256);
+        const __m512 dd = _mm512_permutexvar_ps(dup, _mm512_castps256_ps512(d8_256));
+        const PackedQ2Hx* const hxp = packed_hx + (size_t) g * NT;
         for (int t = 0; t < NT; ++t) {
-            p[t] = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->scale + 2 * b0));
-            corr[t] = _mm512_fmadd_ps(dd, _mm512_maskz_loadu_ps(m16, a[t]->hx + 2 * b0), corr[t]);
+            corr[t] = _mm512_fmadd_ps(dd, hxp[t].v, corr[t]);
+        }
+        for (int i = 0; i < 8; ++i) {
+            const __m512i w = unpack64_q2_0_fast<Vbmi>(blk0 + (size_t) i * 18 + 2, ctrl, three);
+            const __m512 vd = _mm512_set1_ps(df[i]);
+            const PackedQ2Blk* const pkp = packed_blk + (size_t) (b0 + i) * NT;
+            for (int t = 0; t < NT; ++t) {
+                const __m512i dot = _mm512_dpbusd_epi32(zero_i, w, pkp[t].q);
+                const __m512 sv = _mm512_mul_ps(vd, pkp[t].scale);
+                acc[t] = _mm512_fmadd_ps(sv, _mm512_cvtepi32_ps(dot), acc[t]);
+            }
+        }
+    }
+    if (b0 < nblocks) {
+        const uint8_t* blk0 = row + (size_t) b0 * 18;
+        if ((size_t) (row_end - blk0) > kPfAhead) {
+            _mm_prefetch((const char*) (blk0 + kPfAhead), _MM_HINT_T0);
+        }
+        const int nb = nblocks - b0;
+        const __mmask16 m16 = (__mmask16) ((1u << (2 * nb)) - 1u);
+        uint64_t lo64 = 0, hi64 = 0;
+        for (int i = 0; i < nb; ++i) {
+            uint16_t s;
+            std::memcpy(&s, blk0 + (size_t) i * 18, 2);
+            if (i < 4) lo64 |= (uint64_t) s << (16 * i);
+            else       hi64 |= (uint64_t) s << (16 * (i - 4));
+        }
+        const __m256 d8_256 = _mm256_cvtph_ps(_mm_set_epi64x((long long) hi64, (long long) lo64));
+        alignas(32) float df[8];
+        _mm256_store_ps(df, d8_256);
+        const __m512 dd = _mm512_maskz_mov_ps(m16, _mm512_permutexvar_ps(dup, _mm512_castps256_ps512(d8_256)));
+        const PackedQ2Hx* const hxp = packed_hx + (size_t) g * NT;
+        for (int t = 0; t < NT; ++t) {
+            corr[t] = _mm512_fmadd_ps(dd, hxp[t].v, corr[t]);
         }
         for (int i = 0; i < nb; ++i) {
-            const int b = b0 + i;
-            const __m512i w = unpack64_q2_0_t<Vbmi>(blk0 + (size_t) i * 18 + 2);
-            const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
+            const __m512i w = unpack64_q2_0_fast<Vbmi>(blk0 + (size_t) i * 18 + 2, ctrl, three);
+            const __m512 vd = _mm512_set1_ps(df[i]);
+            const PackedQ2Blk* const pkp = packed_blk + (size_t) (b0 + i) * NT;
             for (int t = 0; t < NT; ++t) {
-                const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
-                                                        _mm512_load_si512((const void*) (a[t]->q + b * QK)));
-                acc[t] = _mm512_fmadd_ps(_mm512_permutexvar_ps(idx, p[t]), _mm512_cvtepi32_ps(dot), acc[t]);
+                const __m512i dot = _mm512_dpbusd_epi32(zero_i, w, pkp[t].q);
+                const __m512 sv = _mm512_mul_ps(vd, pkp[t].scale);
+                acc[t] = _mm512_fmadd_ps(sv, _mm512_cvtepi32_ps(dot), acc[t]);
             }
         }
     }
@@ -518,25 +579,69 @@ inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks,
 }
 template <int NT, bool Vbmi>
 void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
+    if (r0 >= r1 || nblocks <= 0) return;
+    // Pre-pack per-block int8 activations, broadcast chunk scales, and masked hx vectors once outside the row loop
+    // (L1d-hot): eliminates per-token cross-lane vpermps, ActQ pointer indirection, and p[NT] register pressure.
+    constexpr int kStackBlocks = 40;
+    constexpr int kStackGroups = 8;
+    const int ng = (nblocks + 7) / 8;
+    alignas(64) PackedQ2Blk stack_blk[kStackBlocks * NT];
+    alignas(64) PackedQ2Hx stack_hx[kStackGroups * NT];
+    static thread_local std::vector<PackedQ2Blk> heap_blk;
+    static thread_local std::vector<PackedQ2Hx> heap_hx;
+    PackedQ2Blk* packed_blk = stack_blk;
+    PackedQ2Hx* packed_hx = stack_hx;
+    if (nblocks > kStackBlocks) {
+        heap_blk.resize((size_t) nblocks * (size_t) NT);
+        packed_blk = heap_blk.data();
+    }
+    if (ng > kStackGroups) {
+        heap_hx.resize((size_t) ng * (size_t) NT);
+        packed_hx = heap_hx.data();
+    }
+    for (int b = 0; b < nblocks; ++b) {
+        for (int t = 0; t < NT; ++t) {
+            PackedQ2Blk& pk = packed_blk[(size_t) b * NT + (size_t) t];
+            pk.q = _mm512_load_si512((const void*) (a[t]->q + b * QK));
+            pk.scale = _mm512_insertf32x8(
+                _mm512_castps256_ps512(_mm256_set1_ps(a[t]->scale[2 * b])),
+                _mm256_set1_ps(a[t]->scale[2 * b + 1]), 1);
+        }
+    }
+    for (int g = 0; g < ng; ++g) {
+        const int b0 = g * 8;
+        const int nb = (nblocks - b0 < 8) ? (nblocks - b0) : 8;
+        const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);
+        for (int t = 0; t < NT; ++t) {
+            packed_hx[(size_t) g * NT + (size_t) t].v = _mm512_maskz_loadu_ps(m16, a[t]->hx + 2 * b0);
+        }
+    }
+    const __m512i dup = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    const __m512i ctrl = _mm512_set1_epi64((long long) 0x0E0C0A0806040200ULL);
+    const __m512i three = _mm512_set1_epi8(3);
     const uint8_t* const row_end = w + (size_t) r1 * row_bytes;
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        q2g_row_multi<NT, Vbmi>(w + (size_t) r * row_bytes, a, nblocks, res, row_end);
+        q2g_row_multi<NT, Vbmi>(w + (size_t) r * row_bytes, packed_blk, packed_hx, nblocks, res, row_end,
+                                dup, ctrl, three);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
 template <bool Vbmi>
 void q2g_rows_nt(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                  float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: q2g_rows<1, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 2: q2g_rows<2, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 3: q2g_rows<3, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 4: q2g_rows<4, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 5: q2g_rows<5, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 6: q2g_rows<6, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 7: q2g_rows<7, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        default: q2g_rows<8, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = (nt - t0 < 8) ? (nt - t0) : 8;
+        switch (k) {
+            case 1: q2g_rows<1, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+            case 2: q2g_rows<2, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+            case 3: q2g_rows<3, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+            case 4: q2g_rows<4, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+            case 5: q2g_rows<5, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+            case 6: q2g_rows<6, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+            case 7: q2g_rows<7, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+            default: q2g_rows<8, Vbmi>(w, row_bytes, nblocks, a + t0, out + t0, r0, r1); break;
+        }
     }
 }
 }  // namespace

@@ -91,6 +91,15 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 }  // namespace strata::metal_engine
 #endif
 
+#if !defined(STRATA_GPU_METAL)
+namespace strata::kernels {
+void mtp_group_eptr(const int32_t* ids, int n, int k_per_tok, const unsigned long long* eptr_table, int n_expert,
+                    unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
+                    int32_t* ent_tok, int32_t* log_ids, void* stream);
+void mtp_patch_eptr(unsigned long long* eptr_table, int32_t idx, unsigned long long val, void* stream);
+}  // namespace strata::kernels
+#endif
+
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
 namespace strata::kernels {
 void argmax_top_prob_split(const float* logits, int n_rows, int n_vocab, void* arg_scratch, void* top_scratch,
@@ -109,6 +118,18 @@ bool mtp_compact_dense_on() {
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
+}
+
+int mtp_expert_slots_env() {
+#if defined(STRATA_GPU_METAL)
+    return 0;
+#else
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_MTP_EXPERT_SLOTS");
+        return (e != nullptr && *e != '\0') ? std::atoi(e) : 0;
+    }();
+    return v;
+#endif
 }
 
 bool mtp_hc_q8_on() {
@@ -292,6 +313,16 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     uint64_t exp_bytes = 0;
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
     const uint64_t s2_bytes = 512ull * strata::kernels::cpu::BLOB;
+    const int slots = mtp_expert_slots_env();
+    if (slots >= 1 && slots < 512) {
+        const uint64_t eff_bytes = (exp_bytes / 512ull) * (uint64_t) slots;
+        if (eff_bytes > s2_bytes) {
+            const uint64_t extra_mib = ((eff_bytes - s2_bytes) + (1ull << 20) - 1ull) >> 20;
+            return base_mib + (int64_t) extra_mib;
+        }
+        const uint64_t saved_mib = (s2_bytes - eff_bytes) >> 20;
+        return std::max<int64_t>(base_mib - (int64_t) saved_mib, 256);
+    }
     if (exp_bytes <= s2_bytes) return base_mib;
     const uint64_t extra_mib = ((exp_bytes - s2_bytes) + (1ull << 20) - 1ull) >> 20;
     return base_mib + (int64_t) extra_mib;
@@ -299,6 +330,12 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cudaStreamSynchronize(cs_);
+    if (owns_weights_ && eptr_dev_ != nullptr && (mtp_cache_hits_ + mtp_cache_misses_) > 0) {
+        const int64_t tot = mtp_cache_hits_ + mtp_cache_misses_;
+        std::fprintf(stderr, "strata mtp: partial-residency cache stats: %lld/%lld hits (%.1f%%), %lld promotions (%d slots)\n",
+                     (long long) mtp_cache_hits_, (long long) tot, 100.0 * (double) mtp_cache_hits_ / (double) tot,
+                     (long long) mtp_cache_promos_, experts_slots_);
+    }
     for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
     for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
     if (pf_dev_) cudaFree(pf_dev_);
@@ -329,6 +366,8 @@ MtpDrafter::~MtpDrafter() {
         cudaFree(dense_);
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
+    if (owns_weights_ && eptr_dev_) cudaFree(eptr_dev_);
+    if (owns_weights_ && experts_host_mapped_) cudaFreeHost(experts_host_mapped_);
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
@@ -341,7 +380,7 @@ MtpDrafter::~MtpDrafter() {
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_,
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_, h_floor_, h_mtp_ids_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_out_, h_bm_prob_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
@@ -566,6 +605,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         hc_q8_off_ = shared->hc_q8_off_;
         dense_vram_bytes_ = shared->dense_vram_bytes_;
         experts_ = shared->experts_;
+        experts_slots_ = shared->experts_slots_;
+        eptr_dev_ = shared->eptr_dev_;
+        experts_host_mapped_ = shared->experts_host_mapped_;
+        experts_host_dev_ = shared->experts_host_dev_;
         native_experts_ = shared->native_experts_;
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
@@ -736,18 +779,78 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
-        std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
-            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
-            cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-            off += n;
+        const int req_slots = mtp_expert_slots_env();
+        bool partial_ok = false;
+        if (req_slots >= 1 && req_slots < (int) g.n_expert) {
+            const uint64_t vram_exp_bytes = (uint64_t) req_slots * expert_blob_bytes_;
+            const uint64_t eptr_bytes = (uint64_t) g.n_expert * sizeof(unsigned long long);
+            const unsigned map_flags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
+            if (cudaHostAlloc(&experts_host_mapped_, (size_t) bytes, map_flags) == cudaSuccess &&
+                cudaHostGetDevicePointer((void**) &experts_host_dev_, experts_host_mapped_, 0) == cudaSuccess &&
+                cudaMalloc((void**) &experts_, (size_t) vram_exp_bytes) == cudaSuccess &&
+                cudaMalloc((void**) &eptr_dev_, (size_t) eptr_bytes) == cudaSuccess) {
+                uint8_t* dst_h = (uint8_t*) experts_host_mapped_;
+                constexpr uint64_t kReadChunk = 64ull << 20;
+                for (uint64_t off = 0; off < bytes;) {
+                    const uint64_t n = std::min<uint64_t>(kReadChunk, bytes - off);
+                    if (std::fread(dst_h + off, 1, (size_t) n, f) != (size_t) n) {
+                        err = "mtp: experts.bin is truncated";
+                        return false;
+                    }
+                    off += n;
+                }
+                if (cudaMemcpy(experts_, experts_host_mapped_, (size_t) vram_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp: uploading initial partial-residency experts failed";
+                    return false;
+                }
+                experts_slots_ = req_slots;
+                mtp_e2slot_.assign((size_t) g.n_expert, -1);
+                mtp_slot2e_.resize((size_t) req_slots);
+                mtp_score_.assign((size_t) g.n_expert, 0u);
+                std::vector<unsigned long long> eptr_h((size_t) g.n_expert, 0ull);
+                for (int e = 0; e < (int) g.n_expert; ++e) {
+                    if (e < req_slots) {
+                        mtp_e2slot_[e] = e;
+                        mtp_slot2e_[e] = e;
+                        mtp_score_[e] = 1u;
+                        eptr_h[e] = (unsigned long long) (experts_ + (size_t) e * expert_blob_bytes_);
+                    } else {
+                        eptr_h[e] = (unsigned long long) (experts_host_dev_ + (size_t) e * expert_blob_bytes_);
+                    }
+                }
+                if (cudaMemcpy(eptr_dev_, eptr_h.data(), (size_t) eptr_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp: uploading eptr_dev_ table failed";
+                    return false;
+                }
+                vram_ += vram_exp_bytes + eptr_bytes;
+                partial_ok = true;
+                std::fprintf(stderr, "strata mtp: partial-residency expert cache: %d/%lld slots in VRAM (%.1f MiB saved -> main expert cache), cold experts zero-copy mapped\n",
+                             req_slots, (long long) g.n_expert, (double) (bytes - vram_exp_bytes) / 1048576.0);
+            } else {
+                (void) cudaGetLastError();
+                if (eptr_dev_) { cudaFree(eptr_dev_); eptr_dev_ = nullptr; }
+                if (experts_) { cudaFree(experts_); experts_ = nullptr; }
+                if (experts_host_mapped_) { cudaFreeHost(experts_host_mapped_); experts_host_mapped_ = nullptr; }
+                experts_host_dev_ = nullptr;
+                std::fprintf(stderr, "strata mtp: STRATA_MTP_EXPERT_SLOTS=%d mapped allocation failed; falling back to all %lld experts in VRAM\n",
+                             req_slots, (long long) g.n_expert);
+            }
         }
-        vram_ += bytes;
+        if (!partial_ok) {
+            experts_slots_ = (int) g.n_expert;
+            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+            std::vector<uint8_t> chunk(64u << 20);
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+                if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+                off += n;
+            }
+            vram_ += bytes;
+        }
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -821,7 +924,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
               mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
               mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
-              (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_));
+              (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_)) &&
+              (!(eptr_dev_ != nullptr && owns_weights_) || mapped((size_t) (T * K * 4 + 64), (void**) &h_mtp_ids_, (void**) &m_mtp_ids_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b) {
@@ -834,6 +938,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
         xn_ = b.take<float>(T * HC * N);
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        qcnt_ = b.take<unsigned>(N / 32);
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
@@ -943,11 +1048,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                      (double) vram_ / 1048576.0);
     } else {
         const double exp_bytes_d = (double) g.n_expert * (double) expert_blob_bytes_;
+        const double exp_vram_d = (double) experts_bytes();
         const std::string fmt_desc = native_experts_
             ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
             : std::string("Q2_0 S2");
         std::fprintf(stderr, "strata mtp: draft layer loaded (%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
-                     fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
+                     fmt_desc.c_str(), (double) vram_ / 1048576.0, exp_vram_d / 1048576.0,
                      (double) dense_vram_bytes_ / 1048576.0, files_s,
                      files_s > 0 ? (exp_bytes_d + (double) dense_file_bytes) / 1048576.0 / files_s : 0.0);
     }
@@ -991,7 +1097,8 @@ void MtpDrafter::record_top2(int j) {
 // ---- the prompt room (see the header): the 512 experts leave the device while a prompt is read, and come back
 uint64_t MtpDrafter::experts_bytes() const {
     if (!owns_weights_ || g_ == nullptr || experts_ == nullptr) return 0;   // a shared drafter's experts are the owner's
-    return (uint64_t) g_->n_expert * expert_blob_bytes_;
+    const uint64_t count = experts_slots_ > 0 ? (uint64_t) experts_slots_ : (uint64_t) g_->n_expert;
+    return count * expert_blob_bytes_;
 }
 
 bool MtpDrafter::experts_lend(std::string& err) {
@@ -1001,6 +1108,11 @@ bool MtpDrafter::experts_lend(std::string& err) {
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
     if (chain_live_) { err = "mtp: a chain is in flight"; return false; }
+    if (eptr_dev_ != nullptr && experts_host_mapped_ != nullptr) {
+        // Partial-residency cache already keeps all 512 experts in page-locked host RAM: zero D2H copy needed!
+        experts_lent_ = true;
+        return true;
+    }
     if (experts_host_ == nullptr) {
         // taken once and kept: the room opens and closes around every long prompt, and a second read of experts.bin
         // (675 MiB) per prompt is what this avoids
@@ -1026,6 +1138,27 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
     if (!experts_lent_) return true;
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
+    if (eptr_dev_ != nullptr && experts_host_mapped_ != nullptr && experts_slots_ > 0) {
+        // Restore each resident expert back into its exact VRAM slot in place (eptr_dev_ stays unchanged).
+        for (int s = 0; s < experts_slots_; ++s) {
+            const int32_t e = mtp_slot2e_[s];
+            if (e < 0 || e >= (int32_t) g_->n_expert) continue;
+            if (cudaMemcpyAsync(experts_ + (size_t) s * expert_blob_bytes_,
+                                (const uint8_t*) experts_host_mapped_ + (size_t) e * expert_blob_bytes_,
+                                (size_t) expert_blob_bytes_, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "mtp: restoring the partial-residency experts failed";
+                return false;
+            }
+        }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "mtp: restoring the partial-residency experts failed";
+            return false;
+        }
+        experts_lent_ = false;
+        return true;
+    }
     // IN PLACE: the address is the one the round and step graphs were captured with, so there is nothing to drop
     if (cudaMemcpy(experts_, experts_host_, (size_t) experts_host_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -1520,6 +1653,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
         }
         g_mp.stamp(3, cs);
@@ -1651,6 +1785,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         }
         g_mp.stamp(8, cs);
@@ -1724,15 +1859,29 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
+        const int log_slot = (step_row == 2 * max_t_ - 1) ? 0 : (step_row - max_t_ + 1);
+        int32_t* log_ids = (m_mtp_ids_ != nullptr && log_slot >= 0 && log_slot < max_t_)
+                               ? (m_mtp_ids_ + (size_t) log_slot * K)
+                               : nullptr;
         if (native_experts_) {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            if (eptr_dev_ != nullptr) {
+                mtp_group_eptr(ids_, (int) (T * K), (int) K, eptr_dev_, (int) g.n_expert, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, log_ids, cs);
+            } else {
+                moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
+                                   grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            }
             native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
             native_expert_grouped(expert_layout_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
                                   (int64_t) T * K, (int64_t) T * K, hit_xq_, hit_scratch_, parts_, cs);
         } else {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            if (eptr_dev_ != nullptr) {
+                mtp_group_eptr(ids_, (int) (T * K), (int) K, eptr_dev_, (int) g.n_expert, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, log_ids, cs);
+            } else {
+                moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                                   grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+            }
             quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
             moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                            hit_xs_, hit_scratch_, parts_, cs);
@@ -1782,6 +1931,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].inject_out = dummy_inj_; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
             // the window's rows in one read (STRATA_HEAD_MIX_MULTI=0 keeps gr_read per row): bitwise the same sums
@@ -1796,6 +1946,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
             for (int t = 0; t < T; ++t)
@@ -2348,6 +2499,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
     }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
+    if (eptr_dev_ != nullptr && n > 0) mtp_update_cache(n);
     if (n_drafts) *n_drafts = n;
     if (result) *result = {n, max_steps};
     ms_draft += ms_since(t0);
@@ -2512,7 +2664,91 @@ int MtpDrafter::chain_poll(std::string& err) {
         chain_prob_[j] = ((volatile float*) h_prob_)[j];
     }
     for (int j = chain_n_; j < 8; ++j) { chain_tok_[j] = 0; chain_prob_[j] = 0.0f; }
+    if (eptr_dev_ != nullptr && chain_n_ > 0) mtp_update_cache(chain_n_);
     return 1;
+}
+
+void MtpDrafter::mtp_update_cache(int n_steps) {
+#if defined(STRATA_GPU_METAL)
+    (void) n_steps;
+    return;
+#else
+    if (eptr_dev_ == nullptr || !owns_weights_ || experts_lent_ || h_mtp_ids_ == nullptr ||
+        experts_host_mapped_ == nullptr || experts_host_dev_ == nullptr || experts_ == nullptr ||
+        g_ == nullptr || ss_ == nullptr || n_steps <= 0 || experts_slots_ <= 0)
+        return;
+    const int n_exp = (int) g_->n_expert;
+    const int K = (int) ss_->k;
+    const int n_entries = std::min(n_steps, max_t_) * K;
+    if (n_entries <= 0 || n_exp <= experts_slots_) return;
+
+    strata_load_fence();
+    ++mtp_cache_rounds_;
+    if ((mtp_cache_rounds_ & 63) == 0) {
+        for (int e = 0; e < n_exp; ++e) mtp_score_[e] >>= 1;
+    }
+
+    uint8_t used_now[1024] = {};
+    int32_t cold_cand[128];
+    int n_cold = 0;
+    for (int i = 0; i < n_entries; ++i) {
+        const int32_t e = ((const volatile int32_t*) h_mtp_ids_)[i];
+        if (e < 0 || e >= n_exp) continue;
+        ++mtp_score_[e];
+        if (e < 1024) used_now[e] = 1;
+        if (mtp_e2slot_[e] >= 0) {
+            ++mtp_cache_hits_;
+        } else {
+            ++mtp_cache_misses_;
+            if (mtp_score_[e] >= 2 && n_cold < 128) {
+                bool dup = false;
+                for (int j = 0; j < n_cold; ++j) if (cold_cand[j] == e) { dup = true; break; }
+                if (!dup) cold_cand[n_cold++] = e;
+            }
+        }
+    }
+    if (n_cold == 0) return;
+
+    constexpr int kMaxPromoPerRound = 4;
+    int promos = 0;
+    for (int ci = 0; ci < n_cold && promos < kMaxPromoPerRound; ++ci) {
+        const int32_t e = cold_cand[ci];
+        if (mtp_e2slot_[e] >= 0) continue;
+        const uint32_t sc_e = mtp_score_[e];
+        int vic_slot = -1;
+        uint32_t min_sc = UINT32_MAX;
+        for (int s = 0; s < experts_slots_; ++s) {
+            const int32_t ve = mtp_slot2e_[s];
+            if (ve >= 0 && ve < 1024 && used_now[ve]) continue;
+            const uint32_t vsc = (ve >= 0 && ve < n_exp) ? mtp_score_[ve] : 0u;
+            if (vsc < min_sc) {
+                min_sc = vsc;
+                vic_slot = s;
+                if (min_sc == 0u) break;
+            }
+        }
+        if (vic_slot < 0 || sc_e <= min_sc) continue;
+        const int32_t vic_e = mtp_slot2e_[vic_slot];
+        const unsigned long long host_vic_ptr = (unsigned long long) (experts_host_dev_ + (size_t) vic_e * expert_blob_bytes_);
+        const unsigned long long vram_slot_ptr = (unsigned long long) (experts_ + (size_t) vic_slot * expert_blob_bytes_);
+        strata::kernels::mtp_patch_eptr(eptr_dev_, vic_e, host_vic_ptr, cs_);
+        if (cudaMemcpyAsync(experts_ + (size_t) vic_slot * expert_blob_bytes_,
+                            (const uint8_t*) experts_host_mapped_ + (size_t) e * expert_blob_bytes_,
+                            (size_t) expert_blob_bytes_, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            strata::kernels::mtp_patch_eptr(eptr_dev_, vic_e, vram_slot_ptr, cs_);
+            break;
+        }
+        strata::kernels::mtp_patch_eptr(eptr_dev_, e, vram_slot_ptr, cs_);
+        mtp_e2slot_[vic_e] = -1;
+        mtp_e2slot_[e] = vic_slot;
+        mtp_slot2e_[vic_slot] = e;
+        if (e < 1024) used_now[e] = 1;
+        ++promos;
+        ++mtp_cache_promos_;
+    }
+    if (promos > 0) (void) cudaStreamQuery(cs_);
+#endif
 }
 
 bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
@@ -2700,6 +2936,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_attn = fused_gr_read_multi(fa, T, xn_, cs);
         }
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
@@ -2823,6 +3060,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_mlp = fused_gr_read_multi(fa, T, xn_, cs);
         }
 
@@ -2887,8 +3125,13 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
-                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        if (eptr_dev_ != nullptr) {
+            mtp_group_eptr(ids_, (int) (T * K), (int) K, eptr_dev_, (int) g.n_expert, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, m_mtp_ids_, cs);
+        } else {
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
+                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        }
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs);
@@ -2940,6 +3183,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].inject_out = bm_dummy_inj_ + t * HC; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -2953,6 +3197,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = sample_ + t * N;
                 if (qfuse_hc) fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36;
             }
+            if (qfuse_hc) fa[0].q8_cnt = qcnt_;
             q8_head = fused_gr_read_multi(fa, T, xn_, cs);
         } else {
             for (int t = 0; t < T; ++t)
@@ -3176,6 +3421,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             return false;
         }
         strata_load_fence();
+        if (eptr_dev_ != nullptr && chunk > 0) mtp_update_cache(chunk);
         const double chunk_ms = ms_since(t0);
         for (int i = 0; i < chunk; ++i) {
             const BatchSlotDraft& it = items[order[(size_t) (base + i)]];

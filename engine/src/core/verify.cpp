@@ -126,6 +126,13 @@ bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev,
 }  // namespace strata::metal_engine
 #endif
 
+#if !defined(STRATA_GPU_METAL)
+namespace strata::kernels {
+void fetch_blobs_rebase(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                        void* stream, const unsigned long long* dst2, unsigned long long* out_ptr);
+}  // namespace strata::kernels
+#endif
+
 namespace strata::core {
 namespace {
 
@@ -343,6 +350,22 @@ inline bool overlap_fetch_on() {
     return on;
 #endif
 }
+// Fused pcie_mode == 2 fetch_blobs_rebase + skip redundant flagB spin on CUDA (default ON on CUDA;
+// STRATA_FAST_FETCH=0 reverts to wait_flag_ge(flagB) + fetch_blobs + rebase_ptrs).
+// Bit-exact: in pcie_mode == 2 DMA is never used (copy_used_ == false), so flagA + plan_copy already
+// guarantees p_ptr2/p_dst2/p_counts[2] are ready, and fetch_blobs_rebase writes rebased pointers into
+// disjoint p_ptr2_staged.
+inline bool fast_fetch_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FAST_FETCH");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+#endif
+}
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 struct Bump {
@@ -534,7 +557,7 @@ bool fuse_wait_on() {
     // block of the copy poll the flag over PCIe and was -1.5 % there, so it stays opt-in.
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_WAIT"); return v != nullptr ? std::atoi(v) : -1; }();
     if (env >= 0) return env == 1 || env == 2;
-    return device_is_sm75();
+    return true;   // CUDA: mode 2 (plan wait + 128-bit vectorized copy fused) on by default; STRATA_FUSE_WAIT=0 disables
 #endif
 }
 // 143-amdk's rows version of the folded wait (copy_rows_from_mapped_after): HIP with fuse_wait_on, CUDA STRATA_FUSE_WAIT=1
@@ -1266,7 +1289,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         const int64_t ptr_off = (i32 + 1) & ~1ll;
         dst2_off_ = (ptr_off + 4 * cap + (cap + 1) + 1 + 1) & ~1ll;
-        plan_i32_ = dst2_off_ + 2 * kStagingBlobs;
+        plan_i32_ = ((dst2_off_ + 2 * kStagingBlobs) + 3) & ~3ll;
         if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
             err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
             return false;
@@ -1338,7 +1361,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
-        plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
+        plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 2ull * (uint64_t) kStagingBlobs + 16ull));
         staging_ = b.take<uint8_t>((uint64_t) staging_blobs_ * strata::kernels::cpu::expert_layout().max_blob);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
@@ -3090,7 +3113,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (ar_on() && K == 8 && n <= 8 && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported()) {
                         route_and_plan_256x8(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                              hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
-                                             (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
+                                             (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 2 * kStagingBlobs + 16),
                                              (long long) max_t_ * K, cs, m_plan_err_);
                         plan_fused = true;
                     } else {
@@ -3145,16 +3168,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+                          plan_ + (size_t) grp * (size_t) (plan_i32_ + 2 * kStagingBlobs + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
             if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 2 * kStagingBlobs + 16), (long long) max_t_ * K, cs);
             else if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
                 resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                               hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                              plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
+                              plan_ + (size_t) grp * (size_t) (plan_i32_ + 2 * kStagingBlobs + 16), (long long) max_t_ * K, skip_ + grp,
 #ifdef STRATA_WITH_LOOP
                               (uint32_t) ((int64_t) sidx * G + grp + 1), cs, nullptr, peer_autonomous_);
 #else
@@ -3280,7 +3303,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
 #endif
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
-        int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+        int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 2 * kStagingBlobs + 16);
         const int32_t* p_counts = pl;
         const int32_t* p_start = pl + 4;
         const int32_t* p_dst = p_start + capx + 1;
@@ -3289,6 +3312,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const unsigned long long* p_ptr = (const unsigned long long*) (pl + ptr_off);
         const unsigned long long* p_ptr2 = p_ptr + capx;
         const int32_t* p_start2 = pl + ptr_off + 4 * capx;
+        unsigned long long* p_ptr2_staged = (unsigned long long*) (pl + plan_i32_);
         float* hit_out = hit_out_ + (size_t) tb * K * N;
         float* parts_out = parts_ + (size_t) tb * K * N;
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -3375,8 +3399,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             const bool ov_fetch = overlap_fetch_on() && sink_.pcie_mode == 2 && m_bal_ == nullptr &&
                                   side_ != nullptr && mfork_ != nullptr && mjoin_ != nullptr;
+            const bool fast_fetch = fast_fetch_on() && sink_.pcie_mode == 2 && m_bal_ == nullptr;
+            const unsigned long long* p_ptr2_use = p_ptr2;
             if (ov_fetch) {
-                // Fork side_ right after wait_flagA + plan_copy: side_ waits on flagB and stages PCIe blobs while cs runs
+                // Fork side_ right after wait_flagA + plan_copy: side_ stages PCIe blobs while cs runs
                 // grouped(VRAM hits). p_dst2 (admitted slots) is disjoint from p_ptr (layer l hits) by fetch_mark; side_ is
                 // joined before mixer end so it is completely idle during post(l).
                 if (cudaEventRecord(mfork_, cs) != cudaSuccess ||
@@ -3384,13 +3410,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: fetch overlap fork failed";
                     return false;
                 }
-                if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, side_);
-                else wait_flag_ge(m_flagB_, ring, side_);
+                if (!fast_fetch) {
+                    if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, side_);
+                    else wait_flag_ge(m_flagB_, ring, side_);
+                }
                 const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, side_, p_dst2);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), side_, p_dst2);
+                if (fast_fetch) {
+                    fetch_blobs_rebase(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, side_, p_dst2,
+                                       p_ptr2_staged);
+                    p_ptr2_use = p_ptr2_staged;
+                } else {
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, side_, p_dst2);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), side_, p_dst2);
+                }
                 if (cudaEventRecord(mjoin_, side_) != cudaSuccess) {
                     err = "verify: fetch overlap join record failed";
                     return false;
@@ -3406,26 +3440,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 19, grp);
                 grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
                 stamp(l, 20, grp);
-                if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
+                if (!fast_fetch) {
+                    if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+                    else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
 #ifdef STRATA_WITH_LOOP
-                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
+                        wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
 #else
-                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+                        wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
 #endif
-                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                    else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                }
                 if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                     uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                     const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
-                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
-                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                    if (fast_fetch) {
+                        fetch_blobs_rebase(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2,
+                                           p_ptr2_staged);
+                        p_ptr2_use = p_ptr2_staged;
+                    } else {
+                        fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
+                        rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                    }
                 }
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            grouped(p_ptr2_use, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -4735,7 +4777,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify window: waiting for the GPU to reach layer", l);
-        const auto verify_timeout = [] {
+        static const auto verify_timeout = [] {
 #if defined(STRATA_USE_HIP)
             constexpr int kDefSec = 30;   // #5718: RDNA4/Linux memory-pressure reclaim can delay a layer past 20 s
 #else

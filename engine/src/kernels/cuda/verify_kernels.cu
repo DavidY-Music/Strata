@@ -677,18 +677,86 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
     const int nb = *n;
     if (nb <= 0) return;
-    const long long total = (long long) nb * per;
-    long long kd = -1;
-    uint4* d = nullptr;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long long) gridDim.x * blockDim.x) {
-        const long long k = i / per, off = i - k * per;
-        if (k != kd) {   // the blob's target, read once per blob a thread visits
-            kd = k;
-            d = dst2 != nullptr && dst2[k] != 0 ? (uint4*) dst2[k] : dst + k * per;
-        }
-        d[off] = ((const uint4*) src[k])[off];
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    for (int k = 0; k < nb; ++k) {
+        const uint4* __restrict__ s = (const uint4*) src[k];
+        uint4* __restrict__ d = (dst2 != nullptr && dst2[k] != 0) ? (uint4*) dst2[k] : (dst + (long long) k * per);
+        for (long long off = tid; off < per; off += stride) d[off] = s[off];
     }
+}
+
+__global__ void fetch_blobs_rebase_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+                                          uint4* __restrict__ dst, long long per,
+                                          const unsigned long long* __restrict__ dst2,
+                                          unsigned long long* __restrict__ out_ptr) {
+    const int nb = *n;
+    if (nb <= 0) return;
+    if (blockIdx.x == 0) {
+        const unsigned long long base = (unsigned long long) dst;
+        const unsigned long long blob_b = (unsigned long long) per * 16ull;
+        for (int k = threadIdx.x; k < nb; k += blockDim.x) {
+            out_ptr[k] = (dst2 != nullptr && dst2[k] != 0) ? dst2[k] : (base + (unsigned long long) k * blob_b);
+        }
+    }
+    const long long tid = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    for (int k = 0; k < nb; ++k) {
+        const uint4* __restrict__ s = (const uint4*) src[k];
+        uint4* __restrict__ d = (dst2 != nullptr && dst2[k] != 0) ? (uint4*) dst2[k] : (dst + (long long) k * per);
+        for (long long off = tid; off < per; off += stride) d[off] = s[off];
+    }
+}
+
+__global__ void mtp_group_eptr_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok,
+                                      const unsigned long long* __restrict__ eptr_table, int n_expert,
+                                      unsigned long long* __restrict__ grp_ptr, int32_t* __restrict__ grp_start,
+                                      int32_t* __restrict__ counts, int32_t* __restrict__ ent_dst,
+                                      int32_t* __restrict__ ent_tok, int32_t* __restrict__ log_ids) {
+    __shared__ int32_t e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
+    const int i = threadIdx.x;
+    const int32_t e = i < n ? ids[i] : -1;
+    e_s[i] = e;
+    if (log_ids != nullptr && i < n) ((volatile int32_t*) log_ids)[i] = e;
+    __syncthreads();
+    int first = i, rank = 0, size = 0;
+    if (i < n) {
+        for (int j = 0; j < i; ++j)
+            if (e_s[j] == e) { if (first == i) first = j; ++rank; }
+        if (first == i)
+            for (int j = i; j < n; ++j) size += (e_s[j] == e);
+    }
+    first_s[i] = first;
+    size_s[i] = (i < n && first == i) ? size : 0;
+    __syncthreads();
+    if (i == 0) {
+        int gi = 0, acc = 0;
+        for (int j = 0; j < n; ++j) {
+            if (first_s[j] == j) {
+                const int32_t eid = e_s[j];
+                gidx_s[j] = gi;
+                gstart_s[gi] = acc;
+                grp_ptr[gi] = (eid >= 0 && eid < n_expert) ? eptr_table[eid] : 0ull;
+                grp_start[gi] = acc;
+                acc += size_s[j];
+                ++gi;
+            }
+        }
+        grp_start[gi] = acc;
+        counts[0] = gi;
+        counts[1] = acc;
+    }
+    __syncthreads();
+    if (i < n) {
+        const int at = gstart_s[gidx_s[first]] + rank;
+        ent_dst[at] = i;
+        ent_tok[at] = i / k_per_tok;
+    }
+}
+
+__global__ void mtp_patch_eptr_kernel(unsigned long long* __restrict__ eptr_table, int32_t idx,
+                                      unsigned long long val) {
+    if (threadIdx.x == 0) eptr_table[idx] = val;
 }
 
 __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
@@ -812,6 +880,40 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr);
+}
+void fetch_blobs_rebase(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                        void* stream, const unsigned long long* dst2, unsigned long long* out_ptr) {
+    if (cap <= 0) return;
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs_rebase: blob size must be a multiple of 16\n"); std::exit(1); }
+#if !defined(__HIPCC__)
+    static const int cfg_ctas = [] {
+        if (const char* v = std::getenv("STRATA_FETCH_BLOBS_CTAS")) {
+            const int c = std::atoi(v);
+            if (c > 0) return c;
+        }
+        const char* ov = std::getenv("STRATA_OVERLAP_FETCH");
+        const bool overlap = (ov == nullptr || ov[0] != '0');
+        return overlap ? -1 : (48 * 8);
+    }();
+    const int grid = cfg_ctas > 0 ? cfg_ctas : std::min(32, std::max(16, cap * 2));
+#else
+    const int grid = 48 * 8;
+#endif
+    fetch_blobs_rebase_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16),
+                                                                       dst2, out_ptr);
+    check("fetch_blobs_rebase");
+}
+void mtp_group_eptr(const int32_t* ids, int n, int k_per_tok, const unsigned long long* eptr_table, int n_expert,
+                    unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
+                    int32_t* ent_tok, int32_t* log_ids, void* stream) {
+    if (n < 1 || n > 128) { std::fprintf(stderr, "mtp_group_eptr: n must be 1..128\n"); std::exit(1); }
+    mtp_group_eptr_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, eptr_table, n_expert, grp_ptr,
+                                                                grp_start, counts, ent_dst, ent_tok, log_ids);
+    check("mtp_group_eptr");
+}
+void mtp_patch_eptr(unsigned long long* eptr_table, int32_t idx, unsigned long long val, void* stream) {
+    mtp_patch_eptr_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(eptr_table, idx, val);
+    check("mtp_patch_eptr");
 }
 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
@@ -2482,6 +2584,23 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
         __threadfence_system();
     }
     __syncthreads();
+#if !defined(__HIPCC__)
+    if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0u) {
+        const int n4 = n >> 2;
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(const_cast<const int32_t*>(src));
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            uint4 v;
+            asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                         : "l"(s4 + i)
+                         : "memory");
+            d4[i] = v;
+        }
+        for (int i = (n4 << 2) + threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+        return;
+    }
+#endif
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 }  // namespace
