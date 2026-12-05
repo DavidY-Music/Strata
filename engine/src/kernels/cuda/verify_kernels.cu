@@ -675,7 +675,9 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
 
 __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
                                    uint4* __restrict__ dst, long long per, const unsigned long long* __restrict__ dst2) {
-    const long long total = (long long) *n * per;
+    const int nb = *n;
+    if (nb <= 0) return;
+    const long long total = (long long) nb * per;
     long long kd = -1;
     uint4* d = nullptr;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
@@ -789,7 +791,23 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  const unsigned long long* dst2) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+#if !defined(__HIPCC__)
+    static const int cfg_ctas = [] {
+        if (const char* v = std::getenv("STRATA_FETCH_BLOBS_CTAS")) {
+            const int c = std::atoi(v);
+            if (c > 0) return c;
+        }
+        const char* ov = std::getenv("STRATA_OVERLAP_FETCH");
+        const bool overlap = (ov == nullptr || ov[0] != '0');
+        return overlap ? -1 : (48 * 8);
+    }();
+    // When overlapping fetch_blobs on side_ with grouped(VRAM hits) on cs_, cap CTAs to 16..32
+    // so PCIe copies saturate PCIe 4.0 x16 without starving cs_'s SMs.
+    const int grid = cfg_ctas > 0 ? cfg_ctas : std::min(32, std::max(16, cap * 2));
+#else
+    const int grid = 48 * 8;
+#endif
+    fetch_blobs_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
@@ -1006,6 +1024,104 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
     rows[row].counter = 0;
 }
 
+// Single-pass online-softmax merge of (max_val, argmax_idx, sum_exp): tie-breaks to the lower index (identical to arg_take).
+__device__ __forceinline__ void arg_sum_merge(float ov, int oi, float os, float& bv, int& bi, float& bs) {
+    const float ninf = __int_as_float(0xff800000);
+    if (ov > bv || (ov == bv && oi < bi)) {
+        if (ov > ninf) bs = (bs != 0.0f ? bs * __expf(bv - ov) : 0.0f) + os;
+        bv = ov;
+        bi = oi;
+    } else if (bv > ninf && os != 0.0f) {
+        bs += os * __expf(ov - bv);
+    }
+}
+
+__device__ __forceinline__ void arg_sum_block(float& bv, int& bi, float& bs, int none) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ float ss[32];
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        const float os = __shfl_down_sync(0xffffffffu, bs, off);
+        arg_sum_merge(ov, oi, os, bv, bi, bs);
+    }
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; ss[warp] = bs; }
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = (int) (blockDim.x >> 5);
+        bv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+        bi = lane < nw ? si[lane] : none;
+        bs = lane < nw ? ss[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            const float os = __shfl_down_sync(0xffffffffu, bs, off);
+            arg_sum_merge(ov, oi, os, bv, bi, bs);
+        }
+    }
+}
+
+// Fused single-pass argmax + softmax top-1 probability over nb <= 32 blocks per row.
+// Reuses existing ArgRow (counter, v[], i[]) and TopRow (parts[32]) scratch buffers with zero extra VRAM.
+__global__ void argmax_top_prob_split_kernel(const float* __restrict__ logits, int n_vocab, int per_block,
+                                             ArgRow* __restrict__ rows, TopRow* __restrict__ tops,
+                                             int32_t* __restrict__ out_ids, float* __restrict__ out_probs) {
+    const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
+    unsigned* counter = &rows[row].counter;
+    float* pv = rows[row].v;
+    int* pi = rows[row].i;
+    float* ps = tops[row].parts;
+    const float* l = logits + (size_t) row * n_vocab;
+    const int lo = b * per_block, hi = min(n_vocab, lo + per_block);
+    const float ninf = __int_as_float(0xff800000);
+    float bv = ninf, bs = 0.0f;
+    int bi = n_vocab;
+    for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+        const float x = l[v];
+        if (x > bv) {
+            bs = (bs != 0.0f) ? (bs * __expf(bv - x) + 1.0f) : 1.0f;
+            bv = x;
+            bi = v;
+        } else if (bv > ninf) {
+            bs += __expf(x - bv);
+        }
+    }
+    arg_sum_block(bv, bi, bs, n_vocab);
+    __shared__ bool last;
+    if (threadIdx.x == 0) {
+        pv[b] = bv;
+        pi[b] = bi;
+        ps[b] = bs;
+        __threadfence();
+        last = atomicAdd(counter, 1u) == (unsigned) (nb - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < 32) {
+        float mv = ninf, ms = 0.0f;
+        int mi = n_vocab;
+        if ((int) threadIdx.x < nb) {
+            mv = ((volatile const float*) pv)[threadIdx.x];
+            mi = ((volatile const int*) pi)[threadIdx.x];
+            ms = ((volatile const float*) ps)[threadIdx.x];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, mv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, mi, off);
+            const float os = __shfl_down_sync(0xffffffffu, ms, off);
+            arg_sum_merge(ov, oi, os, mv, mi, ms);
+        }
+        if (threadIdx.x == 0) {
+            out_ids[row] = mi < n_vocab ? mi : 0;
+            out_probs[row] = ms != 0.0f ? (1.0f / ms) : 0.0f;
+            *counter = 0;
+        }
+    }
+}
+
 }  // namespace
 
 uint64_t argmax_rows_scratch_bytes(int n_rows) { return (uint64_t) n_rows * sizeof(ArgRow); }
@@ -1047,6 +1163,16 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
         logits, n_vocab, ids, probs, (TopRow*) scratch);
     check("row_top_prob_split");
 }
+
+void argmax_top_prob_split(const float* logits, int n_rows, int n_vocab, void* arg_scratch, void* top_scratch,
+                           int32_t* out_ids, float* out_probs, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0) return;
+    const int nb = std::min(32, std::max(1, (n_vocab + 4095) / 4096));
+    const int per_block = (n_vocab + nb - 1) / nb;
+    argmax_top_prob_split_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+        logits, n_vocab, per_block, (ArgRow*) arg_scratch, (TopRow*) top_scratch, out_ids, out_probs);
+    check("argmax_top_prob_split");
+}
 #else
 uint64_t argmax_rows_scratch_bytes(int) { return 0; }
 void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
@@ -1065,6 +1191,10 @@ uint64_t row_top_prob_scratch_bytes(int) { return 0; }
 void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
                         void* stream) {
     row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
+}
+void argmax_top_prob_split(const float*, int, int, void*, void*, int32_t*, float*, void*) {
+    std::fprintf(stderr, "argmax_top_prob_split: not built for this backend\n");
+    std::exit(1);
 }
 #endif
 

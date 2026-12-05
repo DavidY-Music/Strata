@@ -1489,57 +1489,91 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     }
 }
 
-// BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
+namespace {
+inline int dep_ctz64(uint64_t v) {
+#if defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, v);
+    return (int) idx;
+#else
+    return __builtin_ctzll(v);
+#endif
+}
+}  // namespace
+
+// BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows (LPT-ordered), then down rows
+// dynamically dispatched from `dep_dn_ready_` (lowest set bit = heaviest ready expert first, zero cross-expert spin-wait).
 void ExpertPool::dep_task(int i) {
     const NativeFmt& f = *nfmt_;
+    const bool q2_down = q2_native_kernels(f.d_type);
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
-        const int e = i / dep_k_gu_, p = i % dep_k_gu_;
+        const int k = i / dep_k_gu_, p = i % dep_k_gu_;
+        const ExpertJobMulti& job = mjobs_[dep_order_[k]];
         const int h = (int) f.n_ff;
         const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
-        SplitBufMulti& sb = split_multi_[(size_t) e];
-        const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+        SplitBufMulti& sb = split_multi_[(size_t) k];
+        const NativeFmt* const nfmt = job.fmt != nullptr ? job.fmt : nfmt_;
         float* ff[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        for (int t = 0; t < job.nt; ++t) ff[t] = sb.ff[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows_invariant(*nfmt, job.blob, job.nact, job.nt, ff, r0, r1);
         else
-            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
+            native_gu_rows(*nfmt, job.blob, job.nact, job.nt, ff, r0, r1);
+        // The last gate/up worker for expert k observes gu_left 1 -> 0 with acq_rel (acquiring all sibling GU row writes),
+        // quantizes the intermediate immediately, and publishes bit k in dep_dn_ready_ with release semantics.
+        if (dep_[(size_t) k].gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (q2_down) {
+                for (int t = 0; t < job.nt; ++t) act_quant_any(sb.ff[t], (int) f.n_ff, sb.a2[t]);
+            } else {
+                for (int t = 0; t < job.nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+            }
+            dep_dn_ready_[(size_t) (k >> 6)].v.fetch_or(1ull << (k & 63), std::memory_order_release);
+        }
         return;
     }
-    const int j = i - ngu;
-    const int e = j / dep_k_dn_, p = j % dep_k_dn_;
-    DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
-    const bool q2_down = q2_native_kernels(f.d_type);
-    int expect = 0;
-    SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        if (q2_down) {
-            for (int t = 0; t < mjobs_[e].nt; ++t) act_quant_any(sb.ff[t], (int) f.n_ff, sb.a2[t]);
-        } else {
-            for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+    const int nwords = dep_nb_ > 64 ? 2 : 1;
+    int pick_k = -1, pick_p = -1;
+    for (;;) {
+        for (int w = 0; w < nwords; ++w) {
+            uint64_t m = dep_dn_ready_[w].v.load(std::memory_order_acquire);
+            while (m != 0) {
+                const int bit = dep_ctz64(m);
+                const int k = (w << 6) | bit;
+                const int p = dep_[(size_t) k].dn_next.fetch_add(1, std::memory_order_relaxed);
+                if (p < dep_k_dn_) {
+                    if (p + 1 == dep_k_dn_)
+                        dep_dn_ready_[w].v.fetch_and(~(1ull << bit), std::memory_order_relaxed);
+                    pick_k = k;
+                    pick_p = p;
+                    break;
+                }
+                // Another worker already claimed the final slice of expert k; clear stale bit and try the next ready expert.
+                dep_dn_ready_[w].v.fetch_and(~(1ull << bit), std::memory_order_relaxed);
+                m &= m - 1;
+            }
+            if (pick_k >= 0) break;
         }
-        d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+        if (pick_k >= 0) break;
+        strata_cpu_pause();
     }
+    const ExpertJobMulti& job = mjobs_[dep_order_[pick_k]];
+    SplitBufMulti& sb = split_multi_[(size_t) pick_k];
     const int h = (int) f.n_embd;
-    const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
+    const int r0 = (int) ((int64_t) h * pick_p / dep_k_dn_), r1 = (int) ((int64_t) h * (pick_p + 1) / dep_k_dn_);
+    const NativeFmt* const nfmt = job.fmt != nullptr ? job.fmt : nfmt_;
     if (q2_down) {
         const ActQ* a2[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
-                    mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        for (int t = 0; t < job.nt; ++t) a2[t] = &sb.a2[t];
+        q2_rows_any(job.blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
+                    job.nt, job.out, r0, r1);
     } else {
         const void* hq[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+        for (int t = 0; t < job.nt; ++t) hq[t] = sb.hq[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            native_down_rows_invariant(*nfmt, job.blob, hq, job.nt, job.out, r0, r1);
         else
-            native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            native_down_rows(*nfmt, job.blob, hq, job.nt, job.out, r0, r1);
     }
 }
 
@@ -1661,9 +1695,23 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             dep_nb_ = nb;
             dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (per_phase + nb - 1) / nb));
             dep_k_dn_ = (std::max)(1, (std::min)((int) f.n_embd, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
-            for (int e = 0; e < nb; ++e) {
-                dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
-                dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
+            // LPT ordering: schedule heaviest multi-token experts (highest nt) first to eliminate tail stragglers.
+            bool mixed_nt = false;
+            const int nt0 = mjobs_[0].nt;
+            for (int k = 0; k < nb; ++k) {
+                dep_order_[k] = k;
+                if (mjobs_[k].nt != nt0) mixed_nt = true;
+            }
+            if (mixed_nt) {
+                std::stable_sort(dep_order_, dep_order_ + nb, [&](int a, int b) {
+                    return mjobs_[a].nt > mjobs_[b].nt;
+                });
+            }
+            dep_dn_ready_[0].v.store(0, std::memory_order_relaxed);
+            dep_dn_ready_[1].v.store(0, std::memory_order_relaxed);
+            for (int k = 0; k < nb; ++k) {
+                dep_[(size_t) k].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
+                dep_[(size_t) k].dn_next.store(0, std::memory_order_relaxed);
             }
             const auto a = std::chrono::steady_clock::now();
             run_phase(7, nb * (dep_k_gu_ + dep_k_dn_));

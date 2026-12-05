@@ -306,6 +306,7 @@ private:
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
+    const uint8_t* hc_q8(const char* name) const;
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
@@ -320,12 +321,17 @@ private:
     bool q4_ = false, q4_head_ = false;
     uint8_t* dense4_ = nullptr;              ///< --mtp-q4: Q4_0 copies of the Q8_0 tensors
     std::vector<std::pair<std::string, uint64_t>> q4_off_;
+    uint8_t* hc_q8_ = nullptr;               ///< STRATA_HC_Q8: Q8_0 copies of MTP hyper-connection down/up matrices
+    std::vector<std::pair<std::string, uint64_t>> hc_q8_off_;
+    uint64_t dense_vram_bytes_ = 0;          ///< total VRAM of dense_ + dense4_ + hc_q8_
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
-    bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
+    struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    bool make_q4_dense(const std::vector<Tensor>& all_tensors, const std::vector<uint8_t>& blob, std::string& err);
+    bool make_hc_q8_dense(const std::vector<Tensor>& all_tensors, const std::vector<uint8_t>& blob, std::string& err);
     bool make_q4_head(std::string& err);
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;
@@ -352,7 +358,6 @@ private:
     cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
     cudaGraphExec_t round_exec_[9] = {};
 
-    struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;

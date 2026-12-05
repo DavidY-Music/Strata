@@ -329,12 +329,20 @@ inline bool route_window_on() {
     return on;
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
-#ifdef STRATA_Q4_OPT
-// qwen4-opt (alesha-pro/Strata 0d42d69f1a): on the q4_lite shape a STRATA_QFUSE one-token window self-commits like the others (#6583: it did not, and cost sm_86 partial-VRAM decode ~5%)
-#define STRATA_QFUSE_BLOCKS_SELF_COMMIT() (g_qfuse() && !strata::core::q4_opt_enabled())
+// Overlap pcie_mode == 2 fetch_blobs + rebase_ptrs on side_ with grouped(VRAM hits) on cs_ (default ON on CUDA;
+// STRATA_OVERLAP_FETCH=0 reverts to serial). Bit-exact: p_dst2 is disjoint from p_ptr (expert_source fetch_mark)
+// and side_ is idle during post(l).
+inline bool overlap_fetch_on() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+    return false;
 #else
-#define STRATA_QFUSE_BLOCKS_SELF_COMMIT() g_qfuse()   // every other build: the text it had
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_OVERLAP_FETCH");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
 #endif
+}
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 struct Bump {
@@ -1530,6 +1538,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the mixer branch's stream / events could not be created";
         return false;
     }
+    if (side_ == nullptr && overlap_fetch_on() &&
+        (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
+         cudaEventCreateWithFlags(&mfork_, cudaEventDisableTiming) != cudaSuccess ||
+         cudaEventCreateWithFlags(&mjoin_, cudaEventDisableTiming) != cudaSuccess)) {
+        err = "verify: the fetch overlap stream / events could not be created";
+        return false;
+    }
     // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1 or
     // STRATA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  STRATA_VERIFY_DEVICE_HITS=1
     // also plans every layer's resident hit groups on-device when --pcie-frac 0 (set_no_pcie_share), avoiding host flag spins.
@@ -1693,7 +1708,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+    // gdn_step_norm_multi_kernel<false, true> both writes xq_out and commits state on T == 1, so STRATA_QFUSE=1 self-commits cleanly.
+    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -3357,23 +3373,54 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
-            stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
-            stamp(l, 20, grp);
-            if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-            else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-#ifdef STRATA_WITH_LOOP
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
-#else
-                wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
-#endif
-            else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
-            if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+            const bool ov_fetch = overlap_fetch_on() && sink_.pcie_mode == 2 && m_bal_ == nullptr &&
+                                  side_ != nullptr && mfork_ != nullptr && mjoin_ != nullptr;
+            if (ov_fetch) {
+                // Fork side_ right after wait_flagA + plan_copy: side_ waits on flagB and stages PCIe blobs while cs runs
+                // grouped(VRAM hits). p_dst2 (admitted slots) is disjoint from p_ptr (layer l hits) by fetch_mark; side_ is
+                // joined before mixer end so it is completely idle during post(l).
+                if (cudaEventRecord(mfork_, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(side_, mfork_, 0) != cudaSuccess) {
+                    err = "verify: fetch overlap fork failed";
+                    return false;
+                }
+                if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, side_);
+                else wait_flag_ge(m_flagB_, ring, side_);
                 const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
-                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, side_, p_dst2);
+                rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), side_, p_dst2);
+                if (cudaEventRecord(mjoin_, side_) != cudaSuccess) {
+                    err = "verify: fetch overlap join record failed";
+                    return false;
+                }
+                stamp(l, 19, grp);
+                grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
+                if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+                    err = "verify: fetch overlap join wait failed";
+                    return false;
+                }
+            } else {
+                stamp(l, 19, grp);
+                grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+                stamp(l, 20, grp);
+                if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
+                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
+#ifdef STRATA_WITH_LOOP
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
+#else
+                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+#endif
+                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
+                    uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                    const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
+                    fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
+                    rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+                }
             }
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
@@ -5269,9 +5316,8 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
-        // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
-        // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
+    if (last_t_ == 1 && !always_publish_ && one_token_self_commit()) {
+        // a one-token window has advanced the state itself (record_window): no commit graph.
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // STRATA_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
@@ -5331,7 +5377,7 @@ bool Verifier::commit_deferred() const {
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
     if (last_t_ < 1) return false;
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();   // as commit() above
+    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit();   // as commit() above
     return !self && (next_ == nullptr || next_->commit_deferred());
 #endif
 }

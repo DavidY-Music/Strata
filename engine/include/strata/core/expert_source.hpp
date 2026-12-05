@@ -685,24 +685,52 @@ struct ExpertDispatch {
         };
         bool enabled = false;
         int32_t n_layers = 0;
+        int32_t n_expert = 0;
         int32_t n_classes = 0;
         std::vector<int32_t> layer_class;                ///< [n_layers] -> size-class index
         std::vector<std::vector<int32_t>> class_layers;  ///< [n_classes] -> sorted layer indices sharing exact blob_bytes
         std::vector<int32_t> layer_count;                ///< [n_layers] -> live resident slot count
         std::vector<int32_t> layer_min;                  ///< [n_layers] -> minimum resident slot floor per layer
+        std::vector<std::vector<int32_t>> layer_res;     ///< [n_layers] -> compact list of resident expert IDs
+        std::vector<int32_t> pos_in_layer;               ///< [n_layers * n_expert] -> index in layer_res[l], or -1
         std::vector<std::vector<int32_t>> free_slots;    ///< [n_classes] -> pre-evicted free slots for immediate admission
         std::vector<DeferredEvict> defer_evict;          ///< vl > l victims queued for eviction in pre_launch before next window
         uint64_t cross_layer_admits = 0;
+
+        void add_resident(int32_t l, int32_t e) {
+            if (!enabled || l < 0 || l >= n_layers || e < 0 || e >= n_expert) return;
+            const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
+            if (pos_in_layer[idx] >= 0) return;
+            auto& lr = layer_res[(size_t) l];
+            pos_in_layer[idx] = (int32_t) lr.size();
+            lr.push_back(e);
+        }
+
+        void remove_resident(int32_t l, int32_t e) {
+            if (!enabled || l < 0 || l >= n_layers || e < 0 || e >= n_expert) return;
+            const size_t idx = (size_t) l * (size_t) n_expert + (size_t) e;
+            const int32_t pos = pos_in_layer[idx];
+            if (pos < 0) return;
+            auto& lr = layer_res[(size_t) l];
+            const int32_t last_e = lr.back();
+            lr[(size_t) pos] = last_e;
+            pos_in_layer[(size_t) l * (size_t) n_expert + (size_t) last_e] = pos;
+            lr.pop_back();
+            pos_in_layer[idx] = -1;
+        }
 
         bool init(int64_t nl, int64_t ne, const std::vector<int64_t>& layer_bytes, const int32_t* host_res,
                   int32_t floor_cap = 4) {
             enabled = false;
             n_layers = (int32_t) nl;
+            n_expert = (int32_t) ne;
             n_classes = 0;
             layer_class.assign((size_t) (nl > 0 ? nl : 0), -1);
             class_layers.clear();
             layer_count.assign((size_t) (nl > 0 ? nl : 0), 0);
             layer_min.assign((size_t) (nl > 0 ? nl : 0), 0);
+            layer_res.clear();
+            pos_in_layer.clear();
             free_slots.clear();
             defer_evict.clear();
             cross_layer_admits = 0;
@@ -726,10 +754,18 @@ struct ExpertDispatch {
                 if (cl.size() >= 2) { any_shared = true; break; }
             if (!any_shared) return false;
             free_slots.resize((size_t) n_classes);
+            layer_res.resize((size_t) n_layers);
+            pos_in_layer.assign((size_t) n_layers * (size_t) ne, -1);
             for (int32_t l = 0; l < n_layers; ++l) {
-                int32_t cnt = 0;
+                auto& lr = layer_res[(size_t) l];
                 const int32_t* row = host_res + (size_t) l * (size_t) ne;
-                for (int64_t e = 0; e < ne; ++e) cnt += (row[e] >= 0);
+                for (int64_t e = 0; e < ne; ++e) {
+                    if (row[e] >= 0) {
+                        pos_in_layer[(size_t) l * (size_t) ne + (size_t) e] = (int32_t) lr.size();
+                        lr.push_back((int32_t) e);
+                    }
+                }
+                const int32_t cnt = (int32_t) lr.size();
                 layer_count[(size_t) l] = cnt;
                 layer_min[(size_t) l] = std::min<int32_t>(floor_cap, cnt);
             }
@@ -739,18 +775,23 @@ struct ExpertDispatch {
 
         void sync_counts(const int32_t* host_res, int64_t ne, int64_t live_slots) {
             if (!enabled || host_res == nullptr || ne <= 0) return;
+            n_expert = (int32_t) ne;
+            if ((int32_t) layer_res.size() != n_layers) layer_res.resize((size_t) n_layers);
+            pos_in_layer.assign((size_t) n_layers * (size_t) ne, -1);
             std::vector<uint8_t> used((size_t) std::max<int64_t>(0, live_slots), 0);
             for (int32_t l = 0; l < n_layers; ++l) {
-                int32_t cnt = 0;
+                auto& lr = layer_res[(size_t) l];
+                lr.clear();
                 const int32_t* row = host_res + (size_t) l * (size_t) ne;
                 for (int64_t e = 0; e < ne; ++e) {
                     const int32_t s = row[e];
                     if (s >= 0) {
-                        ++cnt;
+                        pos_in_layer[(size_t) l * (size_t) ne + (size_t) e] = (int32_t) lr.size();
+                        lr.push_back((int32_t) e);
                         if ((int64_t) s < live_slots) used[(size_t) s] = 1;
                     }
                 }
-                layer_count[(size_t) l] = cnt;
+                layer_count[(size_t) l] = (int32_t) lr.size();
             }
             for (auto& fq : free_slots) {
                 size_t out = 0;

@@ -5782,13 +5782,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                        : (size_t) slot * (size_t) d.cache_blob));
                     d.res_mut[lb + (size_t) e] = slot;
                     ++d.slab.layer_count[(size_t) d.layers];
+                    d.slab.add_resident((int32_t) d.layers, e);
                     ++d.fetch_admitted;
                     ++d.slab.cross_layer_admits;
                     d.res_dirty = true;
                     d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
                     if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
                 }
-                // Step 2: for remaining candidates, scan resident slots across all layers vl <= d.layers in this size class.
+                // Step 2: for remaining candidates, scan compact resident lists across layers vl <= d.layers in this size class.
                 // vl < d.layers already finished on the verify stream; vl == d.layers excludes fetch_mark (routed this window).
                 const int rem = nc - next_c;
                 struct Vic { int32_t l, e; float u, s; };
@@ -5801,25 +5802,36 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                   ? rem
                                                   : std::max<int32_t>(0, d.slab.layer_count[(size_t) vl] - d.slab.layer_min[(size_t) vl]);
                         if (cap_l <= 0) continue;
+                        const auto& lr = d.slab.layer_res[(size_t) vl];
+                        const int32_t sz = (int32_t) lr.size();
+                        if (sz <= 0) continue;
                         const int lcap = std::min(rem, (int) cap_l);
                         const size_t vlb = (size_t) vl * (size_t) d.n_expert;
                         const float* vu = d.usage.data() + vlb;
                         const float* vs = slow_all ? (slow_all + vlb) : nullptr;
-                        const int32_t e_off = (int32_t) ((d.win_id * 37ull + (uint64_t) vl * 13ull) % (uint64_t) d.n_expert);
+                        const bool is_cur = (vl == (int32_t) d.layers);
+                        const int32_t start = (int32_t) ((d.win_id * 37ull + (uint64_t) vl * 13ull) % (uint64_t) sz);
                         Vic lvic[64];
                         int lnv = 0;
-                        for (int32_t ke = 0; ke < (int32_t) d.n_expert; ++ke) {
-                            const int32_t ve = (e_off + ke) % (int32_t) d.n_expert;
-                            if (d.res_mut[vlb + (size_t) ve] < 0) continue;
-                            if (vl == (int32_t) d.layers && d.fetch_mark[(size_t) ve] != 0) continue;
-                            if (d.fetch_pin != nullptr && d.fetch_pin[vlb + (size_t) ve] != 0) continue;
+                        int32_t stale[64];
+                        int nstale = 0;
+                        auto visit = [&](int32_t ve) {
+                            if (d.res_mut[vlb + (size_t) ve] < 0) {
+                                if (nstale < 64) stale[nstale++] = ve;
+                                return;
+                            }
+                            if (is_cur && d.fetch_mark[(size_t) ve] != 0) return;
+                            if (d.fetch_pin != nullptr && d.fetch_pin[vlb + (size_t) ve] != 0) return;
                             const float uval = vu[ve], sval = vs ? vs[ve] : 0.0f;
                             if (lnv < lcap) lvic[lnv++] = {vl, ve, uval, sval};
                             else if (vic_colder(uval, sval, lvic[lnv - 1].u, lvic[lnv - 1].s)) lvic[lnv - 1] = {vl, ve, uval, sval};
-                            else continue;
+                            else return;
                             for (int j = lnv - 1; j > 0 && vic_colder(lvic[j].u, lvic[j].s, lvic[j - 1].u, lvic[j - 1].s); --j)
                                 std::swap(lvic[j], lvic[j - 1]);
-                        }
+                        };
+                        for (int32_t idx = start; idx < sz; ++idx) visit(lr[(size_t) idx]);
+                        for (int32_t idx = 0; idx < start; ++idx) visit(lr[(size_t) idx]);
+                        for (int si = 0; si < nstale; ++si) d.slab.remove_resident(vl, stale[si]);
                         for (int li = 0; li < lnv; ++li) {
                             if (nv < rem) vic[nv++] = lvic[li];
                             else if (vic_colder(lvic[li].u, lvic[li].s, vic[nv - 1].u, vic[nv - 1].s)) vic[nv - 1] = lvic[li];
@@ -5841,6 +5853,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                        : (size_t) slot * (size_t) d.cache_blob));
                     d.res_mut[vlb + (size_t) v.e] = -1;   // kNotResident
                     d.res_mut[lb + (size_t) e] = slot;
+                    d.slab.remove_resident(v.l, v.e);
+                    d.slab.add_resident((int32_t) d.layers, e);
                     if (v.l != (int32_t) d.layers) {
                         --d.slab.layer_count[(size_t) v.l];
                         ++d.slab.layer_count[(size_t) d.layers];
@@ -5871,28 +5885,36 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                 if (de.layer == vl) ++already_vl;
                             const int32_t cap_l = std::max<int32_t>(0, d.slab.layer_count[(size_t) vl] - d.slab.layer_min[(size_t) vl] - already_vl);
                             if (cap_l <= 0) continue;
+                            const auto& lr = d.slab.layer_res[(size_t) vl];
+                            const int32_t sz = (int32_t) lr.size();
+                            if (sz <= 0) continue;
                             const int lcap = std::min(want_defer, (int) cap_l);
                             const size_t vlb = (size_t) vl * (size_t) d.n_expert;
                             const float* vu = d.usage.data() + vlb;
                             const float* vs = slow_all ? (slow_all + vlb) : nullptr;
-                            const int32_t e_off = (int32_t) ((d.win_id * 37ull + (uint64_t) vl * 13ull) % (uint64_t) d.n_expert);
+                            const int32_t start = (int32_t) ((d.win_id * 37ull + (uint64_t) vl * 13ull) % (uint64_t) sz);
                             Vic lvic[4];
                             int lnv = 0;
-                            for (int32_t ke = 0; ke < (int32_t) d.n_expert; ++ke) {
-                                const int32_t ve = (e_off + ke) % (int32_t) d.n_expert;
-                                if (d.res_mut[vlb + (size_t) ve] < 0) continue;
-                                if (d.fetch_pin != nullptr && d.fetch_pin[vlb + (size_t) ve] != 0) continue;
-                                bool dup = false;
+                            int32_t stale[64];
+                            int nstale = 0;
+                            auto visit = [&](int32_t ve) {
+                                if (d.res_mut[vlb + (size_t) ve] < 0) {
+                                    if (nstale < 64) stale[nstale++] = ve;
+                                    return;
+                                }
+                                if (d.fetch_pin != nullptr && d.fetch_pin[vlb + (size_t) ve] != 0) return;
                                 for (const auto& de : d.slab.defer_evict)
-                                    if (de.layer == vl && de.expert == ve) { dup = true; break; }
-                                if (dup) continue;
+                                    if (de.layer == vl && de.expert == ve) return;
                                 const float uval = vu[ve], sval = vs ? vs[ve] : 0.0f;
                                 if (lnv < lcap) lvic[lnv++] = {vl, ve, uval, sval};
                                 else if (vic_colder(uval, sval, lvic[lnv - 1].u, lvic[lnv - 1].s)) lvic[lnv - 1] = {vl, ve, uval, sval};
-                                else continue;
+                                else return;
                                 for (int j = lnv - 1; j > 0 && vic_colder(lvic[j].u, lvic[j].s, lvic[j - 1].u, lvic[j - 1].s); --j)
                                     std::swap(lvic[j], lvic[j - 1]);
-                            }
+                            };
+                            for (int32_t idx = start; idx < sz; ++idx) visit(lr[(size_t) idx]);
+                            for (int32_t idx = 0; idx < start; ++idx) visit(lr[(size_t) idx]);
+                            for (int si = 0; si < nstale; ++si) d.slab.remove_resident(vl, stale[si]);
                             for (int li = 0; li < lnv; ++li) {
                                 if (fnv < want_defer) fvic[fnv++] = lvic[li];
                                 else if (vic_colder(lvic[li].u, lvic[li].s, fvic[fnv - 1].u, fvic[fnv - 1].s)) fvic[fnv - 1] = lvic[li];

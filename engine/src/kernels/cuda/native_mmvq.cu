@@ -858,6 +858,38 @@ __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
     return d * sumi;
 }
 
+#if !defined(__HIPCC__)
+// T=1 warp-per-row Q4_0 GEMV for large-n_out projections (e.g. MTP dhead_ 106,299 x 2560).
+// 4 warps/CTA = 4 rows/CTA (26,575 CTAs vs 106,299), 2 threads/Q4_0 block (16 blocks/iter/warp =
+// 5 full iterations at n_in=2560 with zero idle lanes), zero __syncthreads(), zero SMEM.
+__launch_bounds__(WARPS * WARP, 4)
+__global__ void native_q4_0_mmvq_warp_kernel(const Q40Block* __restrict__ w,
+                                             const Q81Block* __restrict__ x,
+                                             float* __restrict__ y, int n_in, int n_out) {
+    const int row = int(blockIdx.x) * WARPS + int(threadIdx.y);
+    if (row >= n_out) return;
+    const int lane = int(threadIdx.x);
+    const int b_lane = lane >> 1;      // 0..15: 16 consecutive Q4_0 blocks per warp iteration
+    const int iqs = (lane & 1) << 1;   // 0 or 2: two 4-byte loads (16 nibbles) per thread
+    const int blocks_per_row = n_in / 32;
+    const Q40Block* row_w = w + std::size_t(row) * blocks_per_row;
+    float sum = 0.0f;
+    if (blocks_per_row == 80) {        // n_in == 2560 (Swift 1.5): exact 5-iteration unroll
+#pragma unroll
+        for (int it = 0; it < 5; ++it) {
+            const int kbx = b_lane + it * (WARP / 2);
+            sum += small_q8_dot(row_w + kbx, x + kbx, iqs);
+        }
+    } else {
+        for (int kbx = b_lane; kbx < blocks_per_row; kbx += WARP / 2) {
+            sum += small_q8_dot(row_w + kbx, x + kbx, iqs);
+        }
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) y[row] = sum;
+}
+#endif
+
 // QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
 // the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
 template<typename Weight, int Qi, bool SmallK>
@@ -2601,6 +2633,20 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_small_mmvq_kernel<Weight, Qi, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
+#if !defined(__HIPCC__)
+        if constexpr (std::is_same_v<Weight, Q40Block>) {
+            static const bool q40_warp_on = [] {
+                const char* v = std::getenv("STRATA_Q40_WARP");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (q40_warp_on && n_out >= 16384) {
+                const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+                native_q4_0_mmvq_warp_kernel<<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+                launch_check();
+                return;
+            }
+        }
+#endif
         native_small_mmvq_kernel<Weight, Qi, false><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
     launch_check();
