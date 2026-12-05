@@ -9733,10 +9733,11 @@ int main(int argc, char** argv) {
                 late_mib = std::max<int64_t>(128, late_mib - 32);
             }
         }
-        // Deferred post-READY cudaHostRegister(46.84 GiB) allocates ~90-144 MiB of driver GPU page tables;
-        // price +128 MiB here so post-registration free VRAM stays safely above the reserve (both warm & cold).
+        // Deferred post-READY cudaHostRegister(46.84 GiB) allocates ~140-210 MiB of driver GPU page tables;
+        // price +144 MiB (solo) or +224 MiB (--batch >= 2, which also captures batch MTP + layout graphs) so
+        // post-registration free VRAM stays safely above the reserve (both warm & cold).
         if (srcp == &arena_src && arena_src.bg_reg_pending()) {
-            late_mib += 128;
+            late_mib += (o.batch >= 2 ? 224 : 144);
         }
 #endif
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
