@@ -82,7 +82,7 @@ inline int wddm_effective_reserve_mib(bool wddm_discrete, bool reserve_given, bo
 /// Unpriced late-allocation allowance (MiB) reserved before ExpertCache on auto-sized GPUs.
 /// On Windows WDDM discrete GPUs this covers cuBLAS/hipBLAS handles, DEQUANT_SIDE scratch, 12-token verify
 /// buffers, and 7 captured CUDA graphs so the post-load free VRAM stays strictly above the WDDM floor.
-inline int64_t wddm_late_alloc_mib(bool wddm_discrete, bool defaults026, int64_t base_late_mib = 256) noexcept {
+inline int64_t wddm_late_alloc_mib(bool wddm_discrete, bool defaults026, int64_t base_late_mib = 176) noexcept {
     if (defaults026) return 0;
     return wddm_discrete ? kWddmLateAllocMib : base_late_mib;
 }

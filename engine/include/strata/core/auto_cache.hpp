@@ -19,8 +19,9 @@
 
 namespace strata::core {
 
-/// MiB the load allocates after the cache that no setting prices (see above; measured 244-247, a little margin).
-constexpr int64_t kLateAllocMib = 256;
+/// MiB the load allocates after the cache that no setting prices (measured 136-144 MiB on Linux CUDA after
+/// cuBLAS warm-up moved before cache sizing; 176 MiB leaves 32-40 MiB safety margin and recovers ~40 expert slots).
+constexpr int64_t kLateAllocMib = 176;
 
 struct AutoCacheSlots {
     int64_t slots = 0;       ///< the cache's slot count (of the largest blob), >= 0

@@ -668,6 +668,104 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
+    /// Slow-decay routing counts (decay 0.99 per adapt round) used as a tie-breaker when fast `usage` ties near 0.
+    std::vector<float> usage_slow;
+    /// Window counter incremented at layer 0 of each verify window; drives rotating victim scan start to prevent
+    /// deterministic thrashing of low expert IDs (e=0,1,2...) on ties.
+    uint64_t win_id = 0;
+    /// Cross-layer size-class slab pooling (enabled by default for partial VRAM <50% coverage; STRATA_SLAB_POOL=0 off).
+    /// Groups layers sharing exact `blob_bytes` so hot layers can claim slots from cold layers in the same class
+    /// while preserving a per-layer floor `layer_min[l]`.
+    struct SlabPool {
+        struct DeferredEvict {
+            int32_t layer = 0;
+            int32_t expert = 0;
+            int32_t cls = 0;
+            float max_use = 0.0f;
+        };
+        bool enabled = false;
+        int32_t n_layers = 0;
+        int32_t n_classes = 0;
+        std::vector<int32_t> layer_class;                ///< [n_layers] -> size-class index
+        std::vector<std::vector<int32_t>> class_layers;  ///< [n_classes] -> sorted layer indices sharing exact blob_bytes
+        std::vector<int32_t> layer_count;                ///< [n_layers] -> live resident slot count
+        std::vector<int32_t> layer_min;                  ///< [n_layers] -> minimum resident slot floor per layer
+        std::vector<std::vector<int32_t>> free_slots;    ///< [n_classes] -> pre-evicted free slots for immediate admission
+        std::vector<DeferredEvict> defer_evict;          ///< vl > l victims queued for eviction in pre_launch before next window
+        uint64_t cross_layer_admits = 0;
+
+        bool init(int64_t nl, int64_t ne, const std::vector<int64_t>& layer_bytes, const int32_t* host_res,
+                  int32_t floor_cap = 4) {
+            enabled = false;
+            n_layers = (int32_t) nl;
+            n_classes = 0;
+            layer_class.assign((size_t) (nl > 0 ? nl : 0), -1);
+            class_layers.clear();
+            layer_count.assign((size_t) (nl > 0 ? nl : 0), 0);
+            layer_min.assign((size_t) (nl > 0 ? nl : 0), 0);
+            free_slots.clear();
+            defer_evict.clear();
+            cross_layer_admits = 0;
+            if (nl <= 0 || ne <= 0 || (int64_t) layer_bytes.size() < nl || host_res == nullptr) return false;
+            std::vector<int64_t> class_bytes;
+            for (int32_t l = 0; l < n_layers; ++l) {
+                const int64_t bb = layer_bytes[(size_t) l];
+                int32_t cid = -1;
+                for (int32_t c = 0; c < n_classes; ++c)
+                    if (class_bytes[(size_t) c] == bb) { cid = c; break; }
+                if (cid < 0) {
+                    cid = n_classes++;
+                    class_bytes.push_back(bb);
+                    class_layers.emplace_back();
+                }
+                layer_class[(size_t) l] = cid;
+                class_layers[(size_t) cid].push_back(l);
+            }
+            bool any_shared = false;
+            for (const auto& cl : class_layers)
+                if (cl.size() >= 2) { any_shared = true; break; }
+            if (!any_shared) return false;
+            free_slots.resize((size_t) n_classes);
+            for (int32_t l = 0; l < n_layers; ++l) {
+                int32_t cnt = 0;
+                const int32_t* row = host_res + (size_t) l * (size_t) ne;
+                for (int64_t e = 0; e < ne; ++e) cnt += (row[e] >= 0);
+                layer_count[(size_t) l] = cnt;
+                layer_min[(size_t) l] = std::min<int32_t>(floor_cap, cnt);
+            }
+            enabled = true;
+            return true;
+        }
+
+        void sync_counts(const int32_t* host_res, int64_t ne, int64_t live_slots) {
+            if (!enabled || host_res == nullptr || ne <= 0) return;
+            std::vector<uint8_t> used((size_t) std::max<int64_t>(0, live_slots), 0);
+            for (int32_t l = 0; l < n_layers; ++l) {
+                int32_t cnt = 0;
+                const int32_t* row = host_res + (size_t) l * (size_t) ne;
+                for (int64_t e = 0; e < ne; ++e) {
+                    const int32_t s = row[e];
+                    if (s >= 0) {
+                        ++cnt;
+                        if ((int64_t) s < live_slots) used[(size_t) s] = 1;
+                    }
+                }
+                layer_count[(size_t) l] = cnt;
+            }
+            for (auto& fq : free_slots) {
+                size_t out = 0;
+                for (size_t i = 0; i < fq.size(); ++i) {
+                    const int32_t s = fq[i];
+                    if (s >= 0 && (int64_t) s < live_slots && !used[(size_t) s]) {
+                        used[(size_t) s] = 1;
+                        fq[out++] = s;
+                    }
+                }
+                fq.resize(out);
+            }
+        }
+    };
+    SlabPool slab;
     /// The adaptive tier's evictions reach the device's table before the next window, not when the round's copies
     /// land: until then doorbell_publish_res can skip a layer's activation while the pool computes an evicted expert
     /// from the one published before.  The driver sets it where the tier does not wait for its copies

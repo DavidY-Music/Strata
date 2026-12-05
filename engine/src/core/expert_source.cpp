@@ -5499,6 +5499,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
     if (d.failed) return;
+    if (d.layers == 0) ++d.win_id;
     if (n_tok < 1 || n_tok > strata::kernels::kWindowMaxT) {
         d.failed = true;
         d.fail = "a verify window has more tokens than the multi-token expert kernel takes";
@@ -5541,15 +5542,36 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
-    if (!d.usage.empty())
-        for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
-    // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
-    // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
+    if (!d.usage.empty()) {
+        // Credit 1.0 + 0.25 * (rows - 1) per distinct (window, expert) instead of raw +rows so a single
+        // multi-token burst does not evict consistently hot experts.
+        const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+        const bool track_slow = d.usage_slow.size() == d.usage.size();
+        int32_t seen_e[kMaxWindowEntries];
+        int seen_r[kMaxWindowEntries];
+        int ns = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const int32_t e = ids[i];
+            if (e < 0 || e >= d.n_expert) continue;
+            int found = -1;
+            for (int j = 0; j < ns; ++j)
+                if (seen_e[j] == e) { found = j; break; }
+            if (found >= 0) ++seen_r[found];
+            else { seen_e[ns] = e; seen_r[ns] = 1; ++ns; }
+        }
+        for (int j = 0; j < ns; ++j) {
+            const float delta = 1.0f + 0.25f * (float) (seen_r[j] - 1);
+            d.usage[lb + (size_t) seen_e[j]] += delta;
+            if (track_slow) d.usage_slow[lb + (size_t) seen_e[j]] += delta;
+        }
+    }
+    // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
+    // Distinct experts in routing order; resident ones and the PCIe share of missed ones go to the GPU.
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
+        int distinct_of[kMaxWindowEntries], rows_of[kMaxWindowEntries];
         int nd = 0, nmiss = 0;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
@@ -5562,13 +5584,18 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         };
         for (int64_t i = 0; i < n; ++i) {
             first_of[i] = i;
+            distinct_of[i] = -1;
             for (int64_t j = 0; j < i; ++j)
-                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
+                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; distinct_of[i] = distinct_of[j]; break; }
             if (first_of[i] == i) {
+                distinct_of[i] = nd;
+                rows_of[nd] = 1;
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+            } else {
+                ++rows_of[distinct_of[i]];
             }
         }
         // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
@@ -5583,9 +5610,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
-                int q = 0;
-                while (q < nd && distinct[q] != first_of[i]) ++q;
-                if (q < nd) minr[q] = std::min(minr[q], (int) (i % k));
+                const int q = distinct_of[i];
+                if (q >= 0 && q < nd) minr[q] = std::min(minr[q], (int) (i % k));
             }
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
@@ -5620,26 +5646,40 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         // pinned (the fetch below checks), else it stays a CPU miss exactly as before.  Read once.
         static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
-        int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
+        int groups = 0, entries = 0, fetches = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
-        // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
-        // into a slot as they are fetched (ExpertDispatch::fetch_admit)
+        // STRATA_ADAPT_FETCH: the share prioritizes hot & multi-token misses (multi-token compute is essentially free
+        // on GPU once the blob crosses PCIe), and qualifying ones are copied directly into a cache slot on fetch.
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
         const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
-        if (fetch_on) {
+        for (int q = 0; q < nd; ++q) pick[q] = false;
+        if (m > 0) {
             int mq[kMaxWindowEntries], nm = 0;
             for (int q = 0; q < nd; ++q) {
-                pick[q] = false;
                 const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
                 // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
-                if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                if (!skip_d[q] && e >= 0 && e < d.n_expert &&
+                    d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
+                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) &&
                     d.src->pinned(d.layers, e))
                     mq[nm++] = q;
             }
-            std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+            if (fetch_on) {
+                std::stable_sort(mq, mq + nm, [&](int a, int b) {
+                    const float sa = use[ids[distinct[a]]] + 2.0f * (float) (rows_of[a] - 1);
+                    const float sb = use[ids[distinct[b]]] + 2.0f * (float) (rows_of[b] - 1);
+                    return sa > sb;
+                });
+            } else {
+                // Prioritize multi-token misses (rows >= 2) to GPU over PCIe; tie-break matches last-m routing order.
+                std::stable_sort(mq, mq + nm, [&](int a, int b) {
+                    if (rows_of[a] != rows_of[b]) return rows_of[a] > rows_of[b];
+                    return a > b;
+                });
+            }
             for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
         }
         for (int q = 0; q < nd; ++q) {
@@ -5666,7 +5706,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
-                    if ((fetch_on ? pick[q] : miss_rank >= nmiss - m) && fetches < P.staging_cap && fetches < 64) {
+                    if (m > 0 && pick[q] && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
                         if (src != nullptr) {
                             kd = 1;
@@ -5675,7 +5715,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                             ++fetches;
                         }
                     }
-                    ++miss_rank;
                 }
             }
             for (int64_t i = i0; i < n; ++i)
@@ -5709,10 +5748,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (d.fetch_admit > 0 && P.dst2 != nullptr)
             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
-        if (fetch_on && fetches > 0) {
-            // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
-            // of the layer that the window does not route (its slot is read by nothing until the next window)
+        if (fetch_on && fetches > 0 && d.n_expert > 0) {
+            // The fetched experts routed enough, most-routed first, admitted either into a pre-evicted free slab
+            // slot or by replacing the coldest eligible resident victim (within same blob_bytes size class when
+            // slab pooling is active, respecting vl <= d.layers intra-window safety and per-layer slot floors).
             const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+            const bool has_slow = d.usage_slow.size() == d.usage.size();
+            const float* slow_all = has_slow ? d.usage_slow.data() : nullptr;
+            auto vic_colder = [](float ua, float sa, float ub, float sb) -> bool {
+                return ua != ub ? ua < ub : sa < sb;
+            };
             if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
@@ -5722,30 +5767,179 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
-            int32_t vic[64];
-            int nv = 0;
-            for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
-                if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
-                if (nv < nc) vic[nv++] = e;
-                else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
-                else continue;
-                for (int j = nv - 1; j > 0 && use[vic[j]] < use[vic[j - 1]]; --j) std::swap(vic[j], vic[j - 1]);
-            }
-            for (int j = 0; j < nc && j < nv; ++j) {
-                const int q = cq[j];
-                const int32_t e = ids[pcie_i0[q]], v = vic[j];
-                if (use[e] < use[v] + d.fetch_margin) break;
-                const int32_t slot = d.res_mut[lb + (size_t) v];
-                P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
-                                                                                   : (size_t) slot * (size_t) d.cache_blob));
-                d.res_mut[lb + (size_t) v] = -1;   // kNotResident
-                d.res_mut[lb + (size_t) e] = slot;
-                ++d.fetch_admitted;
-                d.res_dirty = true;
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
-                d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
-                if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+            if (d.slab.enabled && d.layers >= 0 && d.layers < d.slab.n_layers && nc > 0) {
+                const int32_t cls = d.slab.layer_class[(size_t) d.layers];
+                const auto& peers = d.slab.class_layers[(size_t) cls];
+                auto& free_q = d.slab.free_slots[(size_t) cls];
+                // Step 1: admit hottest candidates into any pre-evicted free slots of this size class first.
+                int next_c = 0;
+                while (next_c < nc && !free_q.empty()) {
+                    const int q = cq[next_c++];
+                    const int32_t e = ids[pcie_i0[q]];
+                    const int32_t slot = free_q.back();
+                    free_q.pop_back();
+                    P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                       : (size_t) slot * (size_t) d.cache_blob));
+                    d.res_mut[lb + (size_t) e] = slot;
+                    ++d.slab.layer_count[(size_t) d.layers];
+                    ++d.fetch_admitted;
+                    ++d.slab.cross_layer_admits;
+                    d.res_dirty = true;
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                    if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+                }
+                // Step 2: for remaining candidates, scan resident slots across all layers vl <= d.layers in this size class.
+                // vl < d.layers already finished on the verify stream; vl == d.layers excludes fetch_mark (routed this window).
+                const int rem = nc - next_c;
+                struct Vic { int32_t l, e; float u, s; };
+                Vic vic[64];
+                int nv = 0;
+                if (rem > 0) {
+                    for (int32_t vl : peers) {
+                        if (vl > (int32_t) d.layers) break;   // peers is sorted ascending
+                        const int32_t cap_l = (vl == (int32_t) d.layers)
+                                                  ? rem
+                                                  : std::max<int32_t>(0, d.slab.layer_count[(size_t) vl] - d.slab.layer_min[(size_t) vl]);
+                        if (cap_l <= 0) continue;
+                        const int lcap = std::min(rem, (int) cap_l);
+                        const size_t vlb = (size_t) vl * (size_t) d.n_expert;
+                        const float* vu = d.usage.data() + vlb;
+                        const float* vs = slow_all ? (slow_all + vlb) : nullptr;
+                        const int32_t e_off = (int32_t) ((d.win_id * 37ull + (uint64_t) vl * 13ull) % (uint64_t) d.n_expert);
+                        Vic lvic[64];
+                        int lnv = 0;
+                        for (int32_t ke = 0; ke < (int32_t) d.n_expert; ++ke) {
+                            const int32_t ve = (e_off + ke) % (int32_t) d.n_expert;
+                            if (d.res_mut[vlb + (size_t) ve] < 0) continue;
+                            if (vl == (int32_t) d.layers && d.fetch_mark[(size_t) ve] != 0) continue;
+                            if (d.fetch_pin != nullptr && d.fetch_pin[vlb + (size_t) ve] != 0) continue;
+                            const float uval = vu[ve], sval = vs ? vs[ve] : 0.0f;
+                            if (lnv < lcap) lvic[lnv++] = {vl, ve, uval, sval};
+                            else if (vic_colder(uval, sval, lvic[lnv - 1].u, lvic[lnv - 1].s)) lvic[lnv - 1] = {vl, ve, uval, sval};
+                            else continue;
+                            for (int j = lnv - 1; j > 0 && vic_colder(lvic[j].u, lvic[j].s, lvic[j - 1].u, lvic[j - 1].s); --j)
+                                std::swap(lvic[j], lvic[j - 1]);
+                        }
+                        for (int li = 0; li < lnv; ++li) {
+                            if (nv < rem) vic[nv++] = lvic[li];
+                            else if (vic_colder(lvic[li].u, lvic[li].s, vic[nv - 1].u, vic[nv - 1].s)) vic[nv - 1] = lvic[li];
+                            else break;
+                            for (int j = nv - 1; j > 0 && vic_colder(vic[j].u, vic[j].s, vic[j - 1].u, vic[j - 1].s); --j)
+                                std::swap(vic[j], vic[j - 1]);
+                        }
+                    }
+                }
+                int matched = 0;
+                for (int j = 0; j < rem && j < nv; ++j) {
+                    const int q = cq[next_c + j];
+                    const int32_t e = ids[pcie_i0[q]];
+                    const Vic& v = vic[j];
+                    if (use[e] < v.u + d.fetch_margin) break;
+                    const size_t vlb = (size_t) v.l * (size_t) d.n_expert;
+                    const int32_t slot = d.res_mut[vlb + (size_t) v.e];
+                    P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                       : (size_t) slot * (size_t) d.cache_blob));
+                    d.res_mut[vlb + (size_t) v.e] = -1;   // kNotResident
+                    d.res_mut[lb + (size_t) e] = slot;
+                    if (v.l != (int32_t) d.layers) {
+                        --d.slab.layer_count[(size_t) v.l];
+                        ++d.slab.layer_count[(size_t) d.layers];
+                        ++d.slab.cross_layer_admits;
+                    }
+                    ++d.fetch_admitted;
+                    d.res_dirty = true;
+                    d.res_dirty_idx.push_back((int32_t) (vlb + (size_t) v.e));
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                    if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+                    ++matched;
+                }
+                // Step 3: for unmatched hot candidates (e.g. early layers like Layer 0), queue cold victims from
+                // vl > d.layers to be safely evicted in pre_launch before the next window (zero intra-window d_res hazard).
+                const int unmatched = rem - matched;
+                if (unmatched > 0) {
+                    int cls_pending = (int) free_q.size();
+                    for (const auto& de : d.slab.defer_evict)
+                        if (de.cls == cls) ++cls_pending;
+                    const int want_defer = std::min(unmatched, std::max(0, 4 - cls_pending));
+                    if (want_defer > 0) {
+                        Vic fvic[4];
+                        int fnv = 0;
+                        for (int32_t vl : peers) {
+                            if (vl <= (int32_t) d.layers) continue;
+                            int32_t already_vl = 0;
+                            for (const auto& de : d.slab.defer_evict)
+                                if (de.layer == vl) ++already_vl;
+                            const int32_t cap_l = std::max<int32_t>(0, d.slab.layer_count[(size_t) vl] - d.slab.layer_min[(size_t) vl] - already_vl);
+                            if (cap_l <= 0) continue;
+                            const int lcap = std::min(want_defer, (int) cap_l);
+                            const size_t vlb = (size_t) vl * (size_t) d.n_expert;
+                            const float* vu = d.usage.data() + vlb;
+                            const float* vs = slow_all ? (slow_all + vlb) : nullptr;
+                            const int32_t e_off = (int32_t) ((d.win_id * 37ull + (uint64_t) vl * 13ull) % (uint64_t) d.n_expert);
+                            Vic lvic[4];
+                            int lnv = 0;
+                            for (int32_t ke = 0; ke < (int32_t) d.n_expert; ++ke) {
+                                const int32_t ve = (e_off + ke) % (int32_t) d.n_expert;
+                                if (d.res_mut[vlb + (size_t) ve] < 0) continue;
+                                if (d.fetch_pin != nullptr && d.fetch_pin[vlb + (size_t) ve] != 0) continue;
+                                bool dup = false;
+                                for (const auto& de : d.slab.defer_evict)
+                                    if (de.layer == vl && de.expert == ve) { dup = true; break; }
+                                if (dup) continue;
+                                const float uval = vu[ve], sval = vs ? vs[ve] : 0.0f;
+                                if (lnv < lcap) lvic[lnv++] = {vl, ve, uval, sval};
+                                else if (vic_colder(uval, sval, lvic[lnv - 1].u, lvic[lnv - 1].s)) lvic[lnv - 1] = {vl, ve, uval, sval};
+                                else continue;
+                                for (int j = lnv - 1; j > 0 && vic_colder(lvic[j].u, lvic[j].s, lvic[j - 1].u, lvic[j - 1].s); --j)
+                                    std::swap(lvic[j], lvic[j - 1]);
+                            }
+                            for (int li = 0; li < lnv; ++li) {
+                                if (fnv < want_defer) fvic[fnv++] = lvic[li];
+                                else if (vic_colder(lvic[li].u, lvic[li].s, fvic[fnv - 1].u, fvic[fnv - 1].s)) fvic[fnv - 1] = lvic[li];
+                                else break;
+                                for (int j = fnv - 1; j > 0 && vic_colder(fvic[j].u, fvic[j].s, fvic[j - 1].u, fvic[j - 1].s); --j)
+                                    std::swap(fvic[j], fvic[j - 1]);
+                            }
+                        }
+                        for (int j = 0; j < want_defer && j < fnv; ++j) {
+                            const int32_t e = ids[pcie_i0[cq[next_c + matched + j]]];
+                            if (use[e] < fvic[j].u + d.fetch_margin) break;
+                            d.slab.defer_evict.push_back({fvic[j].l, fvic[j].e, cls, fvic[j].u + 0.5f});
+                        }
+                    }
+                }
+            } else {
+                const float* slow = slow_all ? (slow_all + lb) : nullptr;
+                const int32_t e_off = (int32_t) ((d.win_id * 37ull + (uint64_t) d.layers * 13ull) % (uint64_t) d.n_expert);
+                int32_t vic[64];
+                int nv = 0;
+                for (int32_t ke = 0; ke < (int32_t) d.n_expert && nc > 0; ++ke) {
+                    const int32_t e = (e_off + ke) % (int32_t) d.n_expert;
+                    if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
+                        (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                    const float se = slow ? slow[e] : 0.0f;
+                    if (nv < nc) vic[nv++] = e;
+                    else if (vic_colder(use[e], se, use[vic[nv - 1]], slow ? slow[vic[nv - 1]] : 0.0f)) vic[nv - 1] = e;
+                    else continue;
+                    for (int j = nv - 1; j > 0 && vic_colder(use[vic[j]], slow ? slow[vic[j]] : 0.0f,
+                                                             use[vic[j - 1]], slow ? slow[vic[j - 1]] : 0.0f); --j)
+                        std::swap(vic[j], vic[j - 1]);
+                }
+                for (int j = 0; j < nc && j < nv; ++j) {
+                    const int q = cq[j];
+                    const int32_t e = ids[pcie_i0[q]], v = vic[j];
+                    if (use[e] < use[v] + d.fetch_margin) break;
+                    const int32_t slot = d.res_mut[lb + (size_t) v];
+                    P.dst2[q] = (unsigned long long) (d.cache_base + (d.cache_slot_off ? (size_t) d.cache_slot_off[slot]
+                                                                                       : (size_t) slot * (size_t) d.cache_blob));
+                    d.res_mut[lb + (size_t) v] = -1;   // kNotResident
+                    d.res_mut[lb + (size_t) e] = slot;
+                    ++d.fetch_admitted;
+                    d.res_dirty = true;
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));
+                    d.res_dirty_idx.push_back((int32_t) (lb + (size_t) e));
+                    if (d.fetch_log_on) d.fetch_log.emplace_back((int64_t) (lb + (size_t) e), slot);
+                }
             }
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;

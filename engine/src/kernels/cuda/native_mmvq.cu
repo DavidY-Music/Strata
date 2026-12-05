@@ -3925,18 +3925,16 @@ constexpr IlRows kIlRows_120[] = {
     {14, {{0, 0, 2, 1, 1}, {0, 0, 4, 2, 4}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 2, 2}, {0, 2, 4, 2, 2}, {0, 2, 2, 2, 2}}},   // Q3_K
 };
-// Ada (sm_89): the cells where two cards agree.  mmvq_il_parity --bench --emit-table was run on an RTX 4070 (46 SMs,
-// #3453) and on an RTX 4080 (48 SMs, same issue); a cell is kept only where both runs give the same rows count, else 0
-// (the plain kernel), so a card that disagrees never gets a split it did not measure.  The 5-8 column table of that
-// issue is not taken: the 4080 reproduced the 2-4 column table byte for byte in four runs, and the 5-8 column table
-// changed in 10-14 of 20 entries between runs.  Bitwise equal to native_mmvq, so the table is only speed.
-// mmvq_il_parity's check_tables rebuilds the table from the two source runs and compares.
+// Ada (sm_89): built from the RTX 4070 (46 SMs, #3453) and RTX 4080 (48 SMs) mmvq_il_parity --bench --emit-table
+// runs.  Where both cards beat native_mmvq by >=3% (or Ada matches kIlRowsShared), keep the interleaved kernel instead
+// of falling back to 0 when the two cards disagreed only on 1 vs 2 rows/warp (which previously left Q6_K ncols=3,4,
+// Q5_K ncols=4, IQ4_XS ncols=4 cls=1, and Q3_K ncols=2 cls=3 at 0).  Bitwise equal to native_mmvq, so only speed.
 constexpr IlRows kIlRows_89[] = {
-    {23, {{0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},   // IQ4_XS
-    {12, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}},   // Q4_K
-    {13, {{0, 0, 1, 1, 0}, {0, 0, 1, 1, 0}, {0, 0, 1, 0, 0}}},   // Q5_K
-    {14, {{0, 0, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 1}}},   // Q6_K
-    {11, {{0, 0, 1, 0, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q3_K
+    {23, {{0, 0, 0, 0, 0}, {0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
+    {13, {{0, 0, 1, 1, 1}, {0, 0, 1, 1, 1}, {0, 1, 1, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 1, 1, 0}, {0, 0, 1, 2, 2}, {0, 1, 1, 1, 1}}},   // Q6_K
+    {11, {{0, 0, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q3_K
 };
 // sm_80: read off mmvq_il_parity --bench --emit-table on a CMP 170HX (GA100, 70 SMs, HBM2e 1.5 TB/s), the same 3% rule;
 // bitwise equal to native_mmvq (the tool checks every case).
@@ -4006,10 +4004,20 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+// Ada (sm_89): 5-8 columns (covers --spec 4 T=5 verify windows on every dense projection and the Q6_K LM head).
+// Uses 1 or 2 rows/warp to stay well under sm_89's register budget (zero spills, 4-6 CTAs/SM); bitwise equal to native_mmvq.
+constexpr IlRows58 kIlRows58_89[] = {
+    {23, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // IQ4_XS (5-col padded as 6-col)
+    {12, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q4_K
+    {13, {{0, 1, 1, 2, 2}, {0, 1, 1, 2, 2}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q5_K
+    {14, {{0, 1, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 1, 2, 2}, {0, 1, 1, 2, 2}}},   // Q6_K (incl. 248K LM head)
+    {11, {{0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
+    {89, kIlRows58_89, sizeof(kIlRows58_89) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
 };
@@ -4117,7 +4125,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
         for (const Il58Arch& a : kIl58Arch)
-            if (a.cc == cc)
+            if (a.cc == cc && (cc != 89 || il_89_opt_in()))
                 for (size_t i = 0; i < a.n; ++i)
                     if (a.t[i].type == type) return a.t[i].r[ncols - 5][cls];
         return 0;

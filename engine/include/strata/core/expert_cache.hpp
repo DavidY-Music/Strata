@@ -166,6 +166,13 @@ public:
         old = kNotResident;
     }
 
+    /// Publish a cross-layer replacement into a slot of the exact same blob size class after its slot copy completes.
+    void replace_cross_layer(int64_t old_layer, int32_t old_expert, int64_t new_layer, int32_t new_expert) {
+        auto& old = residency_[(size_t) old_layer * n_expert_ + old_expert];
+        residency_[(size_t) new_layer * n_expert_ + new_expert] = old;
+        old = kNotResident;
+    }
+
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
     /// `admit`'s original policy hands out slots in ARRIVAL ORDER from one counter shared by every layer
@@ -187,10 +194,14 @@ public:
     /// The slot range layer `l` may admit into under per-layer admission.  Exposed so a test can check it.
     void layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const;
 
-    /// The device address of one slot, and its byte capacity inside the arena.
+    /// The device address of one slot, its byte capacity inside the arena, and its exact unpadded blob byte size.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
     size_t slot_capacity(int32_t slot) const;
+    int64_t slot_blob_bytes(int32_t slot) const {
+        if (slot < 0 || slot >= slots_) return 0;
+        return slot_blob_bytes_.empty() ? blob_ : slot_blob_bytes_[(size_t) slot];
+    }
 
     /// Zeros up to 512 boundary bytes at the start of `first_lent_slot` after a prefill loan ends, so vectorized
     /// row-padded quantized kernels reading the tail of `first_lent_slot - 1` never overread leftover NaN scratch.
@@ -280,6 +291,7 @@ private:
     bool per_layer_ = false;
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
+    std::vector<int64_t> slot_blob_bytes_; ///< exact unpadded blob bytes per slot when opened with open_sized()
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
 };

@@ -88,11 +88,41 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
-    __shared__ int s_nmiss, s_lookups, s_cut;
+    // m.ctl[10] (unused slot within kKvCtlInts = 16, zeroed by reset_kernel) caches a verified resident prefix:
+    // every block b in [0, m.ctl[10]) is guaranteed resident in VRAM (m.page_table[b] >= 0). When pos < kv_resident
+    // and all blocks up to max_nkv are already inside this prefix, skip the page-table scan and clock sweep completely.
+    __shared__ int s_nmiss, s_lookups, s_cut, s_fast, s_need_blocks, s_res_pref, s_first_miss;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
-    if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
+    if (threadIdx.x == 0) {
+        s_nmiss = 0;
+        s_lookups = 0;
+        const int res_pref = m.ctl[10];
+        int max_nkv = 0, fast_lookups = 0;
+        bool valid_nkv = true;
+        for (int q = 0; q < n_q; ++q) {
+            const int nkv = steps[q * kStepCount + kStepNKv];
+            const int w = steps[q * kStepCount + kStepWidth];
+            if (w > 0 && nkv < w) valid_nkv = false;
+            if (nkv > max_nkv) max_nkv = nkv;
+            fast_lookups += (w + page_size - 1) / page_size;
+        }
+        const int need_blocks = max_nkv > 0 ? (max_nkv + page_size - 1) / page_size : 0;
+        s_res_pref = res_pref;
+        s_first_miss = res_pref;
+        s_need_blocks = valid_nkv ? need_blocks : ((int) m.n_slots + 1);
+        const bool fast = valid_nkv && need_blocks <= res_pref && need_blocks <= (int) m.n_slots;
+        s_fast = fast ? 1 : 0;
+        if (fast) {
+            m.ctl[0] = epoch;
+            m.ctl[2] = 0;
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+            c[1] += (unsigned long long) fast_lookups;
+            c[2] += 1ull;
+        }
+    }
     __syncthreads();
+    if (s_fast) return;
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
@@ -116,46 +146,65 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
     const int need = s_nmiss, n = (int) m.n_slots;
-    int hand = m.ctl[1], got = 0;
-    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
-        const bool mine = m.slot_stamp[j] == epoch;
-        const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
-        int total = 0;
-        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
-        const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
-        __syncthreads();
-        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
-        __syncthreads();
-        const int cut = s_cut;
-        if (cand && rank < want) {
-            m.miss_slot[got + rank] = j;
-            m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
-        } else if (threadIdx.x < cut && !mine) {
-            m.slot_ref[j] = 0;
+    int hand = m.ctl[1], placed = 0;
+    if (need > 0) {
+        int got = 0;
+        for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+            const int j = (int) (((long long) hand + threadIdx.x) % n);
+            const bool mine = m.slot_stamp[j] == epoch;
+            const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+            int total = 0;
+            const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+            const int want = need - got;
+            if (threadIdx.x == 0) s_cut = RT;
+            __syncthreads();
+            if (cand && rank == want - 1) s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
+            __syncthreads();
+            const int cut = s_cut;
+            if (cand && rank < want) {
+                m.miss_slot[got + rank] = j;
+                m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
+            } else if (threadIdx.x < cut && !mine) {
+                m.slot_ref[j] = 0;
+            }
+            got += total < want ? total : want;
+            hand = (int) (((long long) hand + cut) % n);
+            __syncthreads();
         }
-        got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        // 3. re-point the table; the copy kernel fills the slots
+        placed = got < need ? got : need;
+        for (int k = threadIdx.x; k < need; k += RT) {
+            const int b = m.miss_block[k];
+            if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+            const int sl = m.miss_slot[k];
+            const int old = m.slot_block[sl];
+            if (old >= 0) {
+                m.page_table[old] = -1;
+                if (old < s_res_pref) atomicMin(&s_first_miss, old);
+            }
+            m.slot_block[sl] = b;
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+            m.page_table[b] = sl;
+        }
         __syncthreads();
     }
-    // 3. re-point the table; the copy kernel fills the slots
-    const int placed = got < need ? got : need;
-    for (int k = threadIdx.x; k < need; k += RT) {
-        const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
-        const int sl = m.miss_slot[k];
-        const int old = m.slot_block[sl];
-        if (old >= 0) m.page_table[old] = -1;
-        m.slot_block[sl] = b;
-        m.slot_stamp[sl] = epoch;
-        m.slot_ref[sl] = 1;
-        m.page_table[b] = sl;
+    int new_pref = s_first_miss;
+    const int need_blocks = s_need_blocks;
+    if (new_pref == s_res_pref && need_blocks <= n && s_res_pref < need_blocks) {
+        if (threadIdx.x == 0) s_first_miss = need_blocks;
+        __syncthreads();
+        for (int b = s_res_pref + threadIdx.x; b < need_blocks; b += RT) {
+            if (m.page_table[b] < 0) atomicMin(&s_first_miss, b);
+        }
+        __syncthreads();
+        new_pref = s_first_miss;
     }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
+        m.ctl[10] = new_pref;
         if (placed < need) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
@@ -204,7 +253,7 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
     const unsigned g = blockIdx.y;
     if ((int) g >= cg.ng) return;
     const int need = cg.ctl[g][2];
-    if (need <= 0) return;
+    if (need <= 0 || (int) blockIdx.x >= need) return;
     const int32_t* miss_block = cg.miss_block[g];
     const int32_t* miss_slot = cg.miss_slot[g];
     const Runs r = cg.runs[g];
@@ -221,6 +270,7 @@ __global__ void copy_groups_kernel(KvCopyGroups cg) {
 // One block per missed block (grid-stride): copy its runs from the host copy into its slot, 16 B per thread.
 __global__ void copy_kernel(KvStreamMap m, Runs r) {
     const int need = m.ctl[2];
+    if (need <= 0 || (int) blockIdx.x >= need) return;
     for (int k = blockIdx.x; k < need; k += gridDim.x) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
         for (int a = 0; a < r.n; ++a) {
