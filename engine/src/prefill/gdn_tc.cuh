@@ -55,13 +55,16 @@ static_assert(kTcScanSmemSplit == 97808, "gdn_tc.cuh: the split shared-memory pl
 constexpr size_t kTcScanSmemSplitNorm = kTcScanSmemSplit + GTC_CW * GCH * 4;
 static_assert(kTcScanSmemSplitNorm == 98832, "gdn_tc.cuh: the split + norm shared-memory plan");
 // Lean NP=1 scan (sm_80+, 99-KB cards): only hi images of k, q, T, P (no lo halves), so k, q, v, T, P, sc and te are
-// ALL double-buffered inside 79,888 B (80,912 B with fused output norm) <= 101,376 B opt-in on sm_86/sm_89/sm_120:
-// cp.async of chunk ch+1 overlaps the entire compute of chunk ch (and eliminates the mid-chunk staging barrier).
-template <bool NORM>
+// ALL double-buffered inside 79,888 B (80,912 B with fused output norm; 63,504 B / 64,528 B with FP16 hbuf) <= 101,376 B
+// opt-in on sm_86/sm_89/sm_120: cp.async of chunk ch+1 overlaps the entire compute of chunk ch (and eliminates the
+// mid-chunk staging barrier).
+constexpr int GTC_VP16 = S + 8;   // f16 v rows: 272-B stride (16-B aligned for cp.async, conflict-free LDS.U16)
+template <bool NORM, bool H_F16 = false>
 constexpr size_t kTcScanSmemNp1 =
-    2 * (2 * GCH * GTC_KP * 2 + GCH * GTC_VP * 4 + 2 * GCH * GTC_PP * 2 + GCH * 16) + 16 +
+    2 * (2 * GCH * GTC_KP * 2 + GCH * (H_F16 ? GTC_VP16 * 2 : GTC_VP * 4) + 2 * GCH * GTC_PP * 2 + GCH * 16) + 16 +
     (NORM ? (size_t) GTC_CW * GCH * 4 : 0);
 static_assert(kTcScanSmemNp1<false> == 79888 && kTcScanSmemNp1<true> == 80912, "gdn_tc.cuh: the lean NP=1 shared-memory plan");
+static_assert(kTcScanSmemNp1<false, true> == 63504 && kTcScanSmemNp1<true, true> == 64528, "gdn_tc.cuh: the lean NP=1 FP16-hbuf shared-memory plan");
 // the prep's scratch for a super-block (gdn_tc_scratch, one a device, 60.3 MB; lean NP=1: 30.9 MB): the T images x 2^et as
 // [chunk][vh][2: hi, lo][GCH][GCH] f16 and their scales 2^-et as [chunk][vh], the token scalars as float4
 // [chunk][vh][GCH], the k and q images x 2^8 as [chunk][qh][4: k hi, k lo, q hi, q lo][GCH][S] and the P images x 2^8
@@ -216,6 +219,19 @@ __device__ __forceinline__ void gtc_hi_store4(uint16_t* hi, float4 v, float scal
     const uint32_t h0 = gtc_hi_f16x2(v.x * scale, v.y * scale);
     const uint32_t h1 = gtc_hi_f16x2(v.z * scale, v.w * scale);
     *reinterpret_cast<uint2*>(hi) = make_uint2(h0, h1);
+}
+// Multiply a packed __half2 (bits in u) by 256.0f (exact exponent +8 for unit-norm q/k in FP16 hbuf).
+__device__ __forceinline__ uint32_t gtc_mul256_f16x2(uint32_t u) {
+    union { __half2 h; uint32_t u; } cv;
+    cv.u = u;
+#if STRATA_GDN_TC_SM80
+    cv.h = __hmul2(cv.h, __float2half2_rn(256.0f));
+    return cv.u;
+#else
+    const float2 f = __half22float2(cv.h);
+    cv.h = __floats2half2_rn(f.x * 256.0f, f.y * 256.0f);
+    return cv.u;
+#endif
 }
 // a float4 from shared memory the compiler does not keep: the per-token scalars are read in three phases of a chunk,
 // a component each, and kept across them they cost 24 registers a thread
@@ -786,6 +802,7 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
 // 25.9 KB prep SMEM, and full double-buffering of k, q, v, T, P, sc, te inside 79.9 / 80.9 KB scan SMEM on sm_89).
 constexpr size_t kTcPrepSmemNp1 = (size_t) 2 * GCH * GTC_KP * 2 + 2 * GCH * GTP * 4;
 static_assert(VPK * GCH * GTP * 4 <= 2 * GCH * GTC_KP * 2, "gdn_tc_prep_np1_kernel: A fits where the hi images were");
+template <bool H_F16 = false>
 __global__ void __launch_bounds__(256) gdn_tc_prep_np1_kernel(const float* __restrict__ h, const float* __restrict__ gate,
                                                               const float* __restrict__ beta, uint16_t* __restrict__ ti,
                                                               float* __restrict__ te, float4* __restrict__ sc,
@@ -803,7 +820,32 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_np1_kernel(const float* __res
     const bool pv = warp < 2 * VPK && i < n;
     const float b = pv ? beta[(tb + i) * HV + vh] : 0.0f;
     float gam = pv ? gate[(tb + i) * HV + vh] : 0.0f;
-    {
+    if constexpr (H_F16) {
+        static_assert((GCH * S) % (8 * 256) == 0, "gdn_tc_prep_np1_kernel<true>: 8-half uint4 grid");
+        constexpr int NP = GCH * S / 8 / 256;
+        const __half* h16 = reinterpret_cast<const __half*>(h);
+        uint4 kv[NP], qv[NP];
+#pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            const int p = tid + 256 * m, t = p / (S / 8), r = (p % (S / 8)) * 8;
+            kv[m] = t < n ? *reinterpret_cast<const uint4*>(h16 + (tb + t) * C + HK * S + qh * S + r) : make_uint4(0u, 0u, 0u, 0u);
+            qv[m] = t < n ? *reinterpret_cast<const uint4*>(h16 + (tb + t) * C + qh * S + r) : make_uint4(0u, 0u, 0u, 0u);
+        }
+        uint16_t* img = kq + ((size_t) ch * HK + qh) * 2 * GCH * S;
+#pragma unroll
+        for (int m = 0; m < NP; ++m) {
+            const int p = tid + 256 * m, t = p / (S / 8), r = (p % (S / 8)) * 8;
+            const int o = t * GTC_KP + r;
+            const uint4 ks = make_uint4(gtc_mul256_f16x2(kv[m].x), gtc_mul256_f16x2(kv[m].y),
+                                        gtc_mul256_f16x2(kv[m].z), gtc_mul256_f16x2(kv[m].w));
+            const uint4 qs = make_uint4(gtc_mul256_f16x2(qv[m].x), gtc_mul256_f16x2(qv[m].y),
+                                        gtc_mul256_f16x2(qv[m].z), gtc_mul256_f16x2(qv[m].w));
+            *reinterpret_cast<uint4*>(im + o) = ks;
+            *reinterpret_cast<uint4*>(im + GCH * GTC_KP + o) = qs;
+            *reinterpret_cast<uint4*>(img + t * S + r) = ks;
+            *reinterpret_cast<uint4*>(img + GCH * S + t * S + r) = qs;
+        }
+    } else {
         constexpr int NP = GCH * S / 4 / 256;
         float4 kv[NP], qv[NP];
 #pragma unroll
@@ -895,7 +937,7 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_np1_kernel(const float* __res
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
 }
 
-template <bool NORM>
+template <bool NORM, bool H_F16 = false>
 __global__ void __launch_bounds__(GTC_CW * 32, 1)
 gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                        const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
@@ -904,14 +946,17 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
                        uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0) {
     constexpr int NT = GTC_CW * 32;
     extern __shared__ __align__(16) unsigned char gtc_sm[];
-    uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);             // [2][GCH][GTC_KP]  k hi x 2^8
-    uint16_t* qh = kh + 2 * GCH * GTC_KP;                           // [2][GCH][GTC_KP]  q hi x 2^8
-    float* sv = reinterpret_cast<float*>(qh + 2 * GCH * GTC_KP);    // [2][GCH][GTC_VP]  v (double-buffered!)
-    uint16_t* th = reinterpret_cast<uint16_t*>(sv + 2 * GCH * GTC_VP); // [2][GCH][GTC_PP]  T hi x 2^et
-    uint16_t* ph = th + 2 * GCH * GTC_PP;                           // [2][GCH][GTC_PP]  P hi x 2^8
-    float4* sc = reinterpret_cast<float4*>(ph + 2 * GCH * GTC_PP);  // [2][GCH]  token scalars
-    float* ste = reinterpret_cast<float*>(sc + 2 * GCH);            // [2] (+2 pad = 16 B)  2^-et
-    float* rss = ste + 4;                                           // NORM: [GTC_CW][GCH]  partial sums of squares
+    uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [2][GCH][GTC_KP]  k hi x 2^8
+    uint16_t* qh = kh + 2 * GCH * GTC_KP;                               // [2][GCH][GTC_KP]  q hi x 2^8
+    unsigned char* sv_raw = reinterpret_cast<unsigned char*>(qh + 2 * GCH * GTC_KP);
+    float* sv = reinterpret_cast<float*>(sv_raw);                       // !H_F16: [2][GCH][GTC_VP]  f32 v (double-buffered!)
+    __half* sv16 = reinterpret_cast<__half*>(sv_raw);                   //  H_F16: [2][GCH][GTC_VP16] f16 v (double-buffered!)
+    constexpr size_t kSvBytes = H_F16 ? (size_t) 2 * GCH * GTC_VP16 * 2 : (size_t) 2 * GCH * GTC_VP * 4;
+    uint16_t* th = reinterpret_cast<uint16_t*>(sv_raw + kSvBytes);      // [2][GCH][GTC_PP]  T hi x 2^et
+    uint16_t* ph = th + 2 * GCH * GTC_PP;                               // [2][GCH][GTC_PP]  P hi x 2^8
+    float4* sc = reinterpret_cast<float4*>(ph + 2 * GCH * GTC_PP);      // [2][GCH]  token scalars
+    float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2] (+2 pad = 16 B)  2^-et
+    float* rss = ste + 4;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
     const int vh = blockIdx.x, qhd = vh % HK;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) HV * S;
@@ -925,12 +970,25 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
             uint16_t* dst = (im == 0 ? kh : qh) + (b * GCH + t) * GTC_KP + r;
             gdn_cp16(reinterpret_cast<float*>(dst), reinterpret_cast<const float*>(img + (im * GCH + t) * S + r));
         }
+        if constexpr (H_F16) {
+            static_assert((GCH * S) % (8 * NT) == 0, "gdn_tc_scan_np1_kernel<H_F16>: 8-half cp.async grid");
+            const __half* h16 = reinterpret_cast<const __half*>(h);
 #pragma unroll
-        for (int m = 0; m < GCH * S / 4 / NT; ++m) {
-            const int p = tid + NT * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
-            float* dst = sv + (b * GCH + t) * GTC_VP + r;
-            if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + r);
-            else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int m = 0; m < GCH * S / 8 / NT; ++m) {
+                const int p = tid + NT * m, t = p / (S / 8), r = (p % (S / 8)) * 8;
+                __half* dst = sv16 + (b * GCH + t) * GTC_VP16 + r;
+                if (t < n) gdn_cp16(reinterpret_cast<float*>(dst),
+                                    reinterpret_cast<const float*>(h16 + (c_t0 + t) * C + 2 * HK * S + vh * S + r));
+                else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else {
+#pragma unroll
+            for (int m = 0; m < GCH * S / 4 / NT; ++m) {
+                const int p = tid + NT * m, t = p / (S / 4), r = (p % (S / 4)) * 4;
+                float* dst = sv + (b * GCH + t) * GTC_VP + r;
+                if (t < n) gdn_cp16(dst, h + (c_t0 + t) * C + 2 * HK * S + vh * S + r);
+                else *reinterpret_cast<float4*>(dst) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
         }
         constexpr int kTpPieces = GCH * GCH / 8;
 #pragma unroll
@@ -967,7 +1025,8 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
         const uint16_t* bth = th + b * GCH * GTC_PP;
         const uint16_t* bph = ph + b * GCH * GTC_PP;
-        const float* bsv = sv + b * GCH * GTC_VP;
+        const float* bsv = H_F16 ? nullptr : sv + b * GCH * GTC_VP;
+        const __half* bsv16 = H_F16 ? sv16 + b * GCH * GTC_VP16 : nullptr;
         const float4* bsc = sc + b * GCH;
         // (a) X^T = S0^T K^T and QS^T = S0^T Q^T (hi.hi)
         float m8[8] = {};
@@ -985,12 +1044,20 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const float4 s0 = gtc_lds128(bsc + 8 * nt + 2 * tig), s1 = gtc_lds128(bsc + 8 * nt + 2 * tig + 1);
-            const float* v = bsv + (8 * nt + 2 * tig) * GTC_VP + c0 + gid;
             const float e0 = s0.y * eS, e1 = s1.y * eS;
-            yt[nt][0] = s0.x * fmaf(-e0, xt[nt][0], v[0]);
-            yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], v[GTC_VP]);
-            yt[nt][2] = s0.x * fmaf(-e0, xt[nt][2], v[8]);
-            yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], v[GTC_VP + 8]);
+            if constexpr (H_F16) {
+                const __half* v = bsv16 + (8 * nt + 2 * tig) * GTC_VP16 + c0 + gid;
+                yt[nt][0] = s0.x * fmaf(-e0, xt[nt][0], __half2float(v[0]));
+                yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], __half2float(v[GTC_VP16]));
+                yt[nt][2] = s0.x * fmaf(-e0, xt[nt][2], __half2float(v[8]));
+                yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], __half2float(v[GTC_VP16 + 8]));
+            } else {
+                const float* v = bsv + (8 * nt + 2 * tig) * GTC_VP + c0 + gid;
+                yt[nt][0] = s0.x * fmaf(-e0, xt[nt][0], v[0]);
+                yt[nt][1] = s1.x * fmaf(-e1, xt[nt][1], v[GTC_VP]);
+                yt[nt][2] = s0.x * fmaf(-e0, xt[nt][2], v[8]);
+                yt[nt][3] = s1.x * fmaf(-e1, xt[nt][3], v[GTC_VP + 8]);
+            }
         }
         // (c) D^T = Y^T T^T (hi.hi)
         float my4[4] = {};

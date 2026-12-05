@@ -846,6 +846,7 @@ __global__ void gdn_conv_l2_kernel(const float* __restrict__ hist, const float* 
 // written by attn_qkv hits L2 first; processes 4 tokens per iteration (4x MLP, 1 barrier per 4 tokens on Q/K heads via
 // double-buffered 128-B SMEM, 0 barriers on V heads).
 constexpr int CONV_L2_TILE = 128;
+template <bool H_F16 = false>
 __global__ void __launch_bounds__(128) gdn_conv_l2_reg_kernel(const float* __restrict__ hist,
                                                               const float* __restrict__ qkv,
                                                               const float* __restrict__ w,
@@ -858,6 +859,10 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_reg_kernel(const float* __res
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_L2_TILE < T ? t0 + CONV_L2_TILE : T;
     auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    auto store_h = [&](int64_t idx, float val) {
+        if constexpr (H_F16) reinterpret_cast<__half*>(h)[idx] = __float2half_rn(val);
+        else h[idx] = val;
+    };
     float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     if (blockIdx.x >= 2 * HK) {
@@ -871,16 +876,16 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_reg_kernel(const float* __res
             const float s1 = v1 * w0 + v2 * w1 + x0 * w2 + x1 * w3;
             const float s2 = v2 * w0 + x0 * w1 + x1 * w2 + x2 * w3;
             const float s3 = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
-            h[(t + 0) * C + c] = s0 / (1.0f + __expf(-s0));
-            h[(t + 1) * C + c] = s1 / (1.0f + __expf(-s1));
-            h[(t + 2) * C + c] = s2 / (1.0f + __expf(-s2));
-            h[(t + 3) * C + c] = s3 / (1.0f + __expf(-s3));
+            store_h((t + 0) * C + c, s0 / (1.0f + __expf(-s0)));
+            store_h((t + 1) * C + c, s1 / (1.0f + __expf(-s1)));
+            store_h((t + 2) * C + c, s2 / (1.0f + __expf(-s2)));
+            store_h((t + 3) * C + c, s3 / (1.0f + __expf(-s3)));
             v0 = x1; v1 = x2; v2 = x3;
         }
         for (; t < t1; ++t) {
             const float x = qkv[t * C + c];
             const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
-            h[t * C + c] = s / (1.0f + __expf(-s));
+            store_h(t * C + c, s / (1.0f + __expf(-s)));
             v0 = v1; v1 = v2; v2 = x;
         }
         return;
@@ -918,10 +923,10 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_reg_kernel(const float* __res
         const float ss1 = part[buf][1][0] + part[buf][1][1] + part[buf][1][2] + part[buf][1][3];
         const float ss2 = part[buf][2][0] + part[buf][2][1] + part[buf][2][2] + part[buf][2][3];
         const float ss3 = part[buf][3][0] + part[buf][3][1] + part[buf][3][2] + part[buf][3][3];
-        h[(t + 0) * C + c] = o0 * rsqrtf(ss0 + eps);
-        h[(t + 1) * C + c] = o1 * rsqrtf(ss1 + eps);
-        h[(t + 2) * C + c] = o2 * rsqrtf(ss2 + eps);
-        h[(t + 3) * C + c] = o3 * rsqrtf(ss3 + eps);
+        store_h((t + 0) * C + c, o0 * rsqrtf(ss0 + eps));
+        store_h((t + 1) * C + c, o1 * rsqrtf(ss1 + eps));
+        store_h((t + 2) * C + c, o2 * rsqrtf(ss2 + eps));
+        store_h((t + 3) * C + c, o3 * rsqrtf(ss3 + eps));
     }
     for (; t < t1; ++t, buf ^= 1) {
         const float x = qkv[t * C + c];
@@ -932,7 +937,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_reg_kernel(const float* __res
         if (lane == 0) part[buf][0][warp] = q;
         __syncthreads();
         const float ss = part[buf][0][0] + part[buf][0][1] + part[buf][0][2] + part[buf][0][3];
-        h[t * C + c] = o * rsqrtf(ss + eps);
+        store_h(t * C + c, o * rsqrtf(ss + eps));
     }
 }
 #endif
@@ -943,6 +948,7 @@ __global__ void __launch_bounds__(128) gdn_conv_l2_reg_kernel(const float* __res
 // added in another order than gdn_l2_kernel's (FP32-level difference).  The first three inputs of a run are re-read from
 // qkv (L2 hits; 3 / CONVW_TOK extra reads).  Bytes a token: 41 KB read, 41 KB written, against 114 KB for conv + l2.
 constexpr int CONVW_TOK = 32;
+template <bool H_F16 = false>
 __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                          const float* __restrict__ w, float* __restrict__ h, int64_t T,
                                                          float eps) {
@@ -985,7 +991,16 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
 #pragma unroll
             for (int i = 0; i < 4; ++i) o[i] *= rn;
         }
-        *reinterpret_cast<float4*>(h + t * C + c0) = make_float4(o[0], o[1], o[2], o[3]);
+        if constexpr (H_F16) {
+            const __half2 h01 = __floats2half2_rn(o[0], o[1]);
+            const __half2 h23 = __floats2half2_rn(o[2], o[3]);
+            uint2 u;
+            u.x = *reinterpret_cast<const uint32_t*>(&h01);
+            u.y = *reinterpret_cast<const uint32_t*>(&h23);
+            *reinterpret_cast<uint2*>(reinterpret_cast<__half*>(h) + t * C + c0) = u;
+        } else {
+            *reinterpret_cast<float4*>(h + t * C + c0) = make_float4(o[0], o[1], o[2], o[3]);
+        }
         p0 = p1; p1 = p2; p2 = x;
     }
 }
@@ -1846,11 +1861,13 @@ struct GdnTcNorm {
 };
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
-                       void* ext_scratch = nullptr, size_t ext_bytes = 0) {
+                       void* ext_scratch = nullptr, size_t ext_bytes = 0, bool h_f16 = false) {
     if (T <= 0) return cudaSuccess;
     const bool lean_np1 = (np == 1 && tiles == 1);
-    const size_t need_smem = lean_np1 ? (nm ? kTcScanSmemNp1<true> : kTcScanSmemNp1<false>)
-                                      : (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>);
+    const size_t need_smem = lean_np1
+        ? (h_f16 ? (nm ? kTcScanSmemNp1<true, true> : kTcScanSmemNp1<false, true>)
+                 : (nm ? kTcScanSmemNp1<true, false> : kTcScanSmemNp1<false, false>))
+        : (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>);
     {
         int dev = 0, major = 0, sms = 0, smem = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
@@ -1875,15 +1892,19 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     }
     if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
     {   // once a device
-        static bool attrs[5][64] = {};
-        const int ai = lean_np1 ? (nm ? 4 : 3) : (nm && split ? 2 : (split ? 1 : 0));
+        static bool attrs[7][64] = {};
+        const int ai = lean_np1 ? (h_f16 ? (nm ? 6 : 5) : (nm ? 4 : 3)) : (nm && split ? 2 : (split ? 1 : 0));
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
-            if (ai == 4) {
-                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true>);
+            if (ai == 6) {
+                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true>);
+            } else if (ai == 5) {
+                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, true>);
+            } else if (ai == 4) {
+                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, false>);
             } else if (ai == 3) {
-                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false>);
+                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, false>);
             } else {
                 if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
                 if (ai == 2) {
@@ -1904,11 +1925,19 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         if (lean_np1) {
-            gdn_tc_prep_np1_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-            if (nm)
-                gdn_tc_scan_np1_kernel<true><<<HV, GTC_CW * 32, kTcScanSmemNp1<true>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
-            else
-                gdn_tc_scan_np1_kernel<false><<<HV, GTC_CW * 32, kTcScanSmemNp1<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            if (h_f16) {
+                gdn_tc_prep_np1_kernel<true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+                if (nm)
+                    gdn_tc_scan_np1_kernel<true, true><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, true>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
+                else
+                    gdn_tc_scan_np1_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemNp1<false, true>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            } else {
+                gdn_tc_prep_np1_kernel<false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+                if (nm)
+                    gdn_tc_scan_np1_kernel<true, false><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
+                else
+                    gdn_tc_scan_np1_kernel<false, false><<<HV, GTC_CW * 32, kTcScanSmemNp1<false, false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            }
             continue;
         }
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
@@ -1930,6 +1959,61 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
     }
     return cudaSuccess;
+}
+// Opt-in FP16 hbuf mode (STRATA_GDN_HBUF_F16=1, default OFF): stores gdn_conv's output h as __half inside the
+// existing float[T * C] allocation, halving hbuf DRAM traffic for the lean NP=1 tensor-core prep/scan path.
+bool gdn_hbuf_f16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_HBUF_F16");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+// Shared eligibility gate used by BOTH gdn_conv and gdn_recurrence_impl so conv writes FP16 into h IF AND ONLY IF
+// gdn_recurrence_impl dispatches lean NP=1 TC prep/scan with H_F16=true.
+bool gdn_hbuf_f16_active_for(int64_t T, const void* h) {
+    if (!gdn_hbuf_f16_on()) return false;
+    if (T < 256 || (reinterpret_cast<uintptr_t>(h) & 15u) != 0) return false;
+    static const bool conv_serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;
+    static const int conv_fused_mode = [] {
+        const char* v = std::getenv("STRATA_GDN_CONVL2");
+        return v ? std::atoi(v) : 1;
+    }();
+    static const bool rec_serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    static const bool tc = [] {
+        const char* v = std::getenv("STRATA_GDN_TC");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const int tc_np = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_NP");
+        const int x = v ? std::atoi(v) : 3;
+        return x == 1 || x == 2 ? x : 3;
+    }();
+    if (conv_serial || conv_fused_mode < 1 || rec_serial || !tc || tc_np != 1) return false;
+#if defined(STRATA_EXPERIMENTAL_SM60)
+    const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
+    if (chunk_v && *chunk_v && std::atoi(chunk_v) != 0) return false;
+    const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
+    if (warp_v && *warp_v && std::atoi(warp_v) != 0) return false;
+#endif
+    if (gdn_probe_get() != nullptr || gdn_tc_tiles() != 1) return false;
+    static int dev_ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (dev_ok[dev] == 0) {
+        int major = 0, sms = 0, smem = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+            cudaGetLastError();
+            dev_ok[dev] = -1;
+        } else {
+            const bool ok = strata::cc_major_of(major) >= 8 && sms >= HV &&
+                            (size_t) strata::smem_optin_of(smem) >= kTcScanSmemNp1<true, true>;
+            dev_ok[dev] = ok ? 1 : -1;
+        }
+    }
+    return dev_ok[dev] > 0;
 }
 // Why gdn_rec_chunked (tc false) or gdn_rec_tc (tc true) launched nothing, in words: the same tests asked again.  Only
 // the gdn_probe.hpp `reason` uses it (a test says what it timed); the dispatch itself never calls it.
@@ -3998,16 +4082,32 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
         }();
         const bool fused = fused_mode != 0;
         if (fused_mode >= 2) {
-            gdn_conv_w_kernel<<<dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0,
-                                (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            const dim3 grid(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK)));
+#if !defined(__HIPCC__)
+            const bool h_f16 = gdn_hbuf_f16_active_for(T, h);
+            if (h_f16) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true))
+                    std::fprintf(stderr, "prefill gdn: FP16 hbuf active (STRATA_GDN_HBUF_F16=1)\n");
+                gdn_conv_w_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            } else {
+                gdn_conv_w_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            }
+#else
+            gdn_conv_w_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+#endif
             gdn_conv_hist_kernel<<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, T);
             check("gdn_conv");
             return;
         }
         if (fused) {
 #if !defined(__HIPCC__)
-            gdn_conv_l2_reg_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_L2_TILE - 1) / CONV_L2_TILE)), 128, 0,
-                                     (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            const bool h_f16 = gdn_hbuf_f16_active_for(T, h);
+            const dim3 grid(C / 128, (unsigned) ((T + CONV_L2_TILE - 1) / CONV_L2_TILE));
+            if (h_f16)
+                gdn_conv_l2_reg_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            else
+                gdn_conv_l2_reg_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
 #else
             gdn_conv_l2_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0,
                                  (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
@@ -4184,8 +4284,10 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 // STRATA_GDN_TC_NP=1|2 (experiment, not a default): fewer split passes a product; NP=1 runs lean double-buffered kernels directly
                 static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
                 if (tc_np == 1 && tcl == 1) {
-                    const cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, 1, tcnp, 1, ext_scratch, ext_bytes);
+                    const bool h_f16 = gdn_hbuf_f16_active_for(T, h);
+                    const cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, 1, tcnp, 1, ext_scratch, ext_bytes, h_f16);
                     if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = tcnp != nullptr; }
+                    else if (h_f16) strata::core::exit_device_error("prefill gdn_recurrence (H_F16)", cudaGetErrorString(e));
                     else if (pr) why = gdn_chunk_why(true, e, false, true);
                 } else {
                     cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs, false, 3, nullptr, 1, ext_scratch, ext_bytes);
