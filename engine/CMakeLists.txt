@@ -958,6 +958,20 @@ endif()
 
 strata_cpu_tests()
 
+# Standalone CPU-only shared expert arena pre-warmer (zero CUDA calls; safe on boot or while GPU is busy).
+if(TARGET strata_engine)
+  add_executable(strata-prewarm src/program/prewarm.cpp)
+  strata_utf8_manifest(strata-prewarm)
+  target_link_libraries(strata-prewarm PRIVATE strata_engine)
+  if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/gguf_fixture.hpp")
+    add_executable(arena_cold_load_test src/core/arena_cold_load_test.cpp)
+    target_include_directories(arena_cold_load_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/core)
+    target_link_libraries(arena_cold_load_test PRIVATE strata_engine)
+    add_test(NAME arena_cold_load_test COMMAND arena_cold_load_test)
+    set_tests_properties(arena_cold_load_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 60)
+  endif()
+endif()
+
 # the shared multi-GPU layer (P0: the probe, the planner, the transports; no engine calls it yet)
 strata_mgpu()
 

@@ -1522,13 +1522,26 @@ public:
     ///   1 = start registration here (after pre-arena + pf_warm) and join via `wait_async_reg()` before READY.
     ///   0 = start registration in `begin_shared_async` and join here.
     bool finish_shared_async(std::string& err);
-    /// Launches deferred background per-layer cudaHostRegister (when STRATA_ARENA_REG_BG=2, default). Idempotent.
+    /// Launches deferred background per-layer cudaHostRegister (when STRATA_ARENA_REG_BG=2 on warm shared reload,
+    /// or STRATA_ARENA_COLD_BG_REG=1 on Linux cold load). Idempotent.
     void start_shared_bg_reg();
-    /// True while deferred post-READY registration has not yet been launched (BG=2).
+    /// True while deferred post-READY registration has not yet been launched (warm BG=2 or cold STRATA_ARENA_COLD_BG_REG=1).
     bool bg_reg_pending() const { return bg_reg_pending_; }
-    /// Waits for background registration (when STRATA_ARENA_REG_BG==1) to complete and updates note/pinned_bytes.
+    /// Waits for background registration to complete and updates note/pinned_bytes.
     void wait_async_reg();
     bool async_reg_active() const { return async_arena_ != nullptr; }
+    /// Pure-CPU pre-warmer for a Linux --shared-expert-arena file (zero CUDA calls, safe to run on boot or while
+    /// another process owns the GPU). Populates `shared_arena_file` with the exact SharedArenaHeader, `pack_hash`,
+    /// `kArenaFilled` state word, and expert byte layout that `ArenaExpertSource::begin_shared_async` / `open` expect.
+    /// - If `shared_arena_file` already exists with matching `pack_hash` and `kArenaFilled`, returns true immediately
+    ///   (setting `*already_filled = true` if non-null) without reading the model.
+    /// - If `check_only` is true, never creates or modifies `shared_arena_file`: returns true iff already filled with
+    ///   matching `pack_hash`, else returns false with a diagnostic in `err`.
+    /// - If `shared_arena_file` exists with a mismatched header/size/`pack_hash` (and `!check_only`), unlinks and
+    ///   recreates it cleanly before filling.
+    static bool prewarm_shared_arena(const std::string& pack_dir, const std::string& gguf_path,
+                                     const std::string& shared_arena_file, int threads, std::string& err,
+                                     bool check_only = false, bool* already_filled = nullptr);
     /// Plan v0.3 P6: a native pack without experts.bin takes its experts from the model's GGUF: `native` is the
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }

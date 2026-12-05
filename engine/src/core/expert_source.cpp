@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -73,6 +74,7 @@
 #include <linux/aio_abi.h>   // the kernel's own asynchronous reads (io_submit): no library, allowed by Docker's seccomp
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #endif
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
@@ -6741,32 +6743,96 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         return st;
     }
 #else
+    // POSIX: lockless parallel pread into dst across shared read-only shard fds.
+    // On Linux, optionally uses O_DIRECT with an 8 MiB 4 KiB-aligned bounce buffer per worker thread
+    // (avoiding 46.84 GiB of page-cache double-copy on cold loads), with automatic fallback to buffered pread
+    // if O_DIRECT open/read fails (e.g., tmpfs, FUSE, or unusual sector size).
+    //   STRATA_ARENA_DIRECT: "1" = force O_DIRECT, "0" = force buffered, unset/"auto" = use O_DIRECT when `unbuffered`.
+    //   STRATA_ARENA_DROP_CACHE: "1" = posix_fadvise(POSIX_FADV_DONTNEED) behind buffered reads ("0" disables).
+    bool want_direct = false;
+#if defined(__linux__) && defined(O_DIRECT)
+    if (const char* env_dir = std::getenv("STRATA_ARENA_DIRECT"); env_dir != nullptr && *env_dir) {
+        if (std::strcmp(env_dir, "1") == 0) want_direct = true;
+        else if (std::strcmp(env_dir, "0") == 0) want_direct = false;
+        else want_direct = unbuffered;
+    } else {
+        want_direct = unbuffered;
+    }
+#else
     (void) unbuffered;
-    // POSIX: zero-double-copy lockless pread directly into dst across shared read-only shard fds.
+#endif
+    bool drop_cache = false;
+#if defined(__linux__)
+    if (const char* env_dc = std::getenv("STRATA_ARENA_DROP_CACHE"); env_dc != nullptr && *env_dc) {
+        drop_cache = (env_dc[0] != '0');
+    } else {
+        drop_cache = strata::core::page_cache_drop::enabled();
+    }
+#endif
     struct FdPool {
         std::vector<int> fds;
         ~FdPool() { for (int fd : fds) if (fd >= 0) ::close(fd); }
     } fd_pool;
-    std::map<std::string, int> name_to_fd;
+    struct OpenShard {
+        int fd = -1;
+        bool is_direct = false;
+    };
+    std::map<std::string, OpenShard> name_to_fd;
     std::vector<int> role_fd((size_t) (3 * lay.n_layers), -1);
+    std::vector<uint8_t> role_is_direct((size_t) (3 * lay.n_layers), 0);
+    std::vector<std::string> role_path((size_t) (3 * lay.n_layers));
+    bool any_direct = false;
+    uint64_t max_per = 0;
     for (int64_t l = 0; l < lay.n_layers; ++l) {
+        const auto& fm = lay.fmt[(size_t) l];
+        const uint64_t blob = lay.bytes[(size_t) l];
+        max_per = std::max<uint64_t>(max_per, std::max<uint64_t>(fm.up_off, blob - fm.down_off));
         for (int r = 0; r < 3; ++r) {
             const std::string name = expert_gguf_file(gguf, lay, l, r);
+            role_path[(size_t) (3 * l + r)] = name;
             auto it = name_to_fd.find(name);
             if (it == name_to_fd.end()) {
-                const int fd = ::open(name.c_str(), O_RDONLY);
-                if (fd < 0) {
-                    st.seconds = -1.0;
-                    st.ok = false;
-                    st.error = "cannot open shard " + name + " while reading the experts from the GGUF";
-                    return st;
+                OpenShard os{};
+#if defined(__linux__) && defined(O_DIRECT)
+                if (want_direct) {
+                    const int dfd = ::open(name.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+                    if (dfd >= 0) {
+                        os.fd = dfd;
+                        os.is_direct = true;
+                        any_direct = true;
+                    }
                 }
-                fd_pool.fds.push_back(fd);
-                it = name_to_fd.emplace(name, fd).first;
+#endif
+                if (os.fd < 0) {
+                    const int bfd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (bfd < 0) {
+                        st.seconds = -1.0;
+                        st.ok = false;
+                        st.error = "cannot open shard " + name + " while reading the experts from the GGUF";
+                        return st;
+                    }
+                    os.fd = bfd;
+                    os.is_direct = false;
+                }
+                fd_pool.fds.push_back(os.fd);
+                it = name_to_fd.emplace(name, os).first;
             }
-            role_fd[(size_t) (3 * l + r)] = it->second;
+            role_fd[(size_t) (3 * l + r)] = it->second.fd;
+            role_is_direct[(size_t) (3 * l + r)] = it->second.is_direct ? 1 : 0;
         }
     }
+    // Lazy buffered fallback fds if a shard opened with O_DIRECT rejects an aligned pread (e.g., FUSE / >4 KiB sector).
+    std::mutex fb_mu;
+    std::map<std::string, int> fb_fds;
+    auto get_buffered_fd = [&](const std::string& name) -> int {
+        std::lock_guard<std::mutex> lk(fb_mu);
+        auto it = fb_fds.find(name);
+        if (it != fb_fds.end()) return it->second;
+        const int bfd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+        if (bfd >= 0) fd_pool.fds.push_back(bfd);
+        fb_fds.emplace(name, bfd);
+        return bfd;
+    };
     auto pread_all = [](int fd, uint8_t* p, uint64_t n, uint64_t off) -> bool {
         uint64_t done = 0;
         while (done < n) {
@@ -6777,6 +6843,21 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         }
         return true;
     };
+    constexpr uint64_t kAlign = 4096;
+    auto pread_direct_window = [](int fd, uint8_t* p, uint64_t a0, uint64_t req, uint64_t min_needed) -> bool {
+        uint64_t got_total = 0;
+        while (got_total < min_needed) {
+            if ((got_total & (kAlign - 1)) != 0) return false;
+            const uint64_t rem = req - got_total;
+            const ssize_t g = ::pread(fd, p + got_total, (size_t) rem, (off_t) (a0 + got_total));
+            if (g > 0) got_total += (uint64_t) g;
+            else if (g < 0 && errno == EINTR) continue;
+            else return false;
+        }
+        return true;
+    };
+    const uint64_t direct_buf_cap = std::max<uint64_t>(
+        8ull << 20, ((max_per + 2 * kAlign + kAlign - 1) / kAlign) * kAlign);
     int eff_threads = std::max(1, threads);
     if (const char* rt = std::getenv("STRATA_ARENA_READ_THREADS"); rt != nullptr && *rt) {
         eff_threads = std::max(1, std::min(32, std::atoi(rt)));
@@ -6787,6 +6868,15 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     const int64_t total_tasks = lay.n_layers * 3;
     auto worker_posix = [&]() {
         std::vector<uint8_t> buf;
+        struct AlignedBuf {
+            uint8_t* ptr = nullptr;
+            ~AlignedBuf() { if (ptr != nullptr) std::free(ptr); }
+        } direct_buf;
+        if (any_direct) {
+            void* raw = nullptr;
+            if (::posix_memalign(&raw, (size_t) kAlign, (size_t) direct_buf_cap) == 0)
+                direct_buf.ptr = static_cast<uint8_t*>(raw);
+        }
         for (;;) {
             const int64_t task = next.fetch_add(1, std::memory_order_relaxed);
             if (task >= total_tasks || bad.load(std::memory_order_relaxed)) break;
@@ -6800,6 +6890,63 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             const int fd = role_fd[(size_t) task];
             const uint64_t src = lay.gguf_off[(size_t) task];
             const uint64_t pbytes = per[r];
+            const uint64_t total = pbytes * (uint64_t) lay.n_expert;
+            if (role_is_direct[(size_t) task] && direct_buf.ptr != nullptr && pbytes > 0) {
+                const uint64_t max_payload = direct_buf_cap - 2 * kAlign;
+                const uint64_t experts_per_chunk = std::max<uint64_t>(1, max_payload / pbytes);
+                const uint64_t chunk = experts_per_chunk * pbytes;
+                int fb_fd = -1;
+                for (uint64_t done = 0; done < total; done += chunk) {
+                    if (bad.load(std::memory_order_relaxed)) return;
+                    const uint64_t n = std::min<uint64_t>(chunk, total - done);
+                    const uint64_t file_off = src + done;
+                    const uint64_t a0 = file_off & ~(kAlign - 1);
+                    const uint64_t lead = file_off - a0;
+                    const uint64_t a1 = (file_off + n + kAlign - 1) & ~(kAlign - 1);
+                    const uint64_t req = a1 - a0;
+                    const uint64_t min_needed = lead + n;
+                    bool ok = false;
+                    if (fb_fd < 0) {
+                        ok = pread_direct_window(fd, direct_buf.ptr, a0, req, min_needed);
+                    }
+                    if (!ok) {
+                        if (fb_fd < 0) fb_fd = get_buffered_fd(role_path[(size_t) task]);
+                        if (fb_fd < 0 || !pread_all(fb_fd, direct_buf.ptr + lead, n, file_off)) {
+                            bad.store(true, std::memory_order_release);
+                            return;
+                        }
+#if defined(__linux__)
+                        if (drop_cache) {
+                            const uint64_t d0 = (file_off + kAlign - 1) & ~(kAlign - 1);
+                            const uint64_t d1 = (file_off + n) & ~(kAlign - 1);
+                            if (d1 > d0) (void) strata::core::page_cache_drop::drop_range(fb_fd, d0, d1 - d0);
+                        }
+#endif
+                    }
+                    const uint8_t* q = direct_buf.ptr + lead;
+                    const uint64_t k_experts = n / pbytes;
+                    const uint64_t e0 = done / pbytes;
+                    for (uint64_t k = 0; k < k_experts; ++k) {
+                        std::memcpy(dst + dst_blob(l, (int64_t) (e0 + k)) + at[r], q + k * pbytes, (size_t) pbytes);
+                    }
+                }
+                continue;
+            }
+            // Buffered pread path (+ optional POSIX_FADV_DONTNEED behind reads).
+#if defined(__linux__)
+            uint64_t drop_cursor = (src + kAlign - 1) & ~(kAlign - 1);
+            const uint64_t drop_limit = (src + total) & ~(kAlign - 1);
+            auto maybe_drop = [&](uint64_t read_end, bool final_flush) {
+                if (!drop_cache) return;
+                const uint64_t hi = std::min<uint64_t>(drop_limit, read_end & ~(kAlign - 1));
+                if (hi > drop_cursor && (final_flush || hi - drop_cursor >= (8ull << 20))) {
+                    (void) strata::core::page_cache_drop::drop_range(fd, drop_cursor, hi - drop_cursor);
+                    drop_cursor = hi;
+                }
+            };
+#else
+            auto maybe_drop = [&](uint64_t, bool) {};
+#endif
             if (pbytes >= 65536) {
                 for (int64_t e = 0; e < lay.n_expert; ++e) {
                     if (bad.load(std::memory_order_relaxed)) return;
@@ -6807,9 +6954,9 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         bad.store(true, std::memory_order_release);
                         return;
                     }
+                    maybe_drop(src + (uint64_t) (e + 1) * pbytes, e + 1 == lay.n_expert);
                 }
             } else {
-                const uint64_t total = pbytes * (uint64_t) lay.n_expert;
                 const uint64_t chunk = pbytes * 16;
                 if (buf.size() < chunk) buf.resize((size_t) chunk);
                 for (uint64_t done = 0; done < total; done += chunk) {
@@ -6823,6 +6970,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / pbytes + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * pbytes, (size_t) pbytes);
                     }
+                    maybe_drop(src + done + n, done + n >= total);
                 }
             }
         }
@@ -7062,6 +7210,349 @@ void ArenaExpertSource::wait_async_reg() {
             note_ = a->note;
         }
     }
+}
+
+bool ArenaExpertSource::prewarm_shared_arena(const std::string& pack_dir, const std::string& gguf_path,
+                                             const std::string& shared_arena_file, int threads, std::string& err,
+                                             bool check_only, bool* already_filled) {
+    if (already_filled != nullptr) *already_filled = false;
+    err.clear();
+#if defined(_WIN32)
+    (void) pack_dir; (void) gguf_path; (void) shared_arena_file; (void) threads; (void) check_only;
+    err = "prewarm_shared_arena is only supported on Linux";
+    return false;
+#else
+    if (pack_dir.empty()) { err = "prewarm_shared_arena: pack_dir is empty"; return false; }
+    if (shared_arena_file.empty()) { err = "prewarm_shared_arena: shared_arena_file is empty"; return false; }
+
+    // 1. Discover geometry from native_experts.txt (or canonical experts.bin) and load ExpertLayout (pure CPU).
+    const std::string native_txt = pack_dir + "/native_experts.txt";
+    const std::string experts_path = pack_dir + "/experts.bin";
+    int64_t n_layers = 0;
+    int64_t n_expert = strata::kernels::cpu::NE;
+    {
+        std::ifstream nin(native_txt);
+        if (nin) {
+            std::string line;
+            int64_t max_l = -1;
+            while (std::getline(nin, line)) {
+                if (line.empty()) continue;
+                if (line[0] == '#') {
+                    const size_t at = line.find("(n_expert ");
+                    if (at != std::string::npos) {
+                        const long long ne = std::atoll(line.c_str() + at + 10);
+                        if (ne > 0) n_expert = (int64_t) ne;
+                    }
+                    continue;
+                }
+                std::istringstream ss(line);
+                long long l = -1;
+                if (ss >> l && l >= 0) {
+                    if (l > max_l) max_l = (int64_t) l;
+                }
+            }
+            if (max_l < 0) {
+                err = "prewarm_shared_arena: no layer entries found in " + native_txt;
+                return false;
+            }
+            n_layers = max_l + 1;
+        } else {
+            std::ifstream ein(experts_path, std::ios::binary | std::ios::ate);
+            if (!ein) {
+                err = "prewarm_shared_arena: neither " + native_txt + " nor " + experts_path + " exists";
+                return false;
+            }
+            const uint64_t sz = (uint64_t) ein.tellg();
+            const uint64_t blob_b = (uint64_t) strata::kernels::cpu::BLOB;
+            const uint64_t per_layer = (uint64_t) n_expert * blob_b;
+            if (per_layer == 0 || sz < per_layer) {
+                err = "prewarm_shared_arena: " + experts_path + " is too small (" + std::to_string(sz) + " B)";
+                return false;
+            }
+            if (sz % per_layer == 0) {
+                n_layers = (int64_t) (sz / per_layer);
+            } else if (sz > blob_b && (sz - blob_b) % per_layer == 0) {
+                n_layers = (int64_t) ((sz - blob_b) / per_layer);
+            } else {
+                err = "prewarm_shared_arena: cannot infer layer count from " + experts_path +
+                      " (" + std::to_string(sz) + " B)";
+                return false;
+            }
+        }
+    }
+    if (!strata::kernels::cpu::expert_layout_load(pack_dir, n_layers, n_expert, err)) {
+        err = "prewarm_shared_arena: " + err;
+        return false;
+    }
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    const uint64_t want = lay.total;
+    const uint64_t arena_bytes = want + lay.max_blob;
+
+    // Must match SharedArenaHeader in src/core/pinned.cu byte-for-byte.
+    constexpr uint64_t kSharedArenaHeaderBytes = 4096;
+    constexpr char kSharedArenaMagic[16] = "STRATA-ARENA-V1";
+    constexpr uint64_t kArenaFilled = ~uint64_t{0};
+    struct PrewarmHeader {
+        char magic[16];
+        uint32_t version;
+        uint32_t header_bytes;
+        uint64_t arena_bytes;
+        uint64_t pack_hash;
+        uint64_t reserved[4];
+    };
+    static_assert(sizeof(PrewarmHeader) <= kSharedArenaHeaderBytes);
+    static_assert(offsetof(PrewarmHeader, reserved) == 40);
+
+    if (arena_bytes > UINT64_MAX - kSharedArenaHeaderBytes) {
+        err = "prewarm_shared_arena: arena size overflows header";
+        return false;
+    }
+    const uint64_t file_bytes = kSharedArenaHeaderBytes + arena_bytes;
+
+    const bool has_experts_bin = (bool) std::ifstream(experts_path, std::ios::binary);
+    const bool from_gguf = !has_experts_bin && lay.native && !lay.gguf_off.empty() && !gguf_path.empty();
+    if (from_gguf) {
+        if (!check_experts_gguf(gguf_path, lay, err)) {
+            err = "prewarm_shared_arena: " + err;
+            return false;
+        }
+    } else if (has_experts_bin) {
+        std::ifstream f(experts_path, std::ios::binary | std::ios::ate);
+        if (!f) { err = "prewarm_shared_arena: cannot open " + experts_path; return false; }
+        const uint64_t got = (uint64_t) f.tellg();
+        if (got != want && got != arena_bytes) {
+            err = "prewarm_shared_arena: " + experts_path + " is " + std::to_string(got) +
+                  " B, expected " + std::to_string(want) + " B";
+            return false;
+        }
+    } else {
+        err = "prewarm_shared_arena: pack has no experts.bin; pass --native <gguf>";
+        return false;
+    }
+
+    uint64_t pack_hash = 0;
+    if (!shared_arena_pack_hash(pack_dir, experts_path, gguf_path, lay, pack_hash, err)) return false;
+
+    auto header_matches = [&](const PrewarmHeader& hdr) -> bool {
+        return std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) == 0 &&
+               hdr.version == 1 &&
+               hdr.header_bytes == kSharedArenaHeaderBytes &&
+               hdr.arena_bytes == arena_bytes &&
+               hdr.pack_hash == pack_hash;
+    };
+
+    // 2. Fast read-only probe (<1 ms): if already filled with matching header & pack_hash, exit immediately.
+    {
+        const int rfd = ::open(shared_arena_file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            struct stat st{};
+            PrewarmHeader hdr{};
+            const bool stat_ok = (::fstat(rfd, &st) == 0);
+            const ssize_t got_hdr = stat_ok ? ::pread(rfd, &hdr, sizeof hdr, 0) : -1;
+            ::close(rfd);
+            if (stat_ok && st.st_size >= 0 && (uint64_t) st.st_size == file_bytes &&
+                got_hdr == (ssize_t) sizeof hdr && header_matches(hdr) && hdr.reserved[0] == kArenaFilled) {
+                if (already_filled != nullptr) *already_filled = true;
+                return true;
+            }
+            if (check_only) {
+                if (!stat_ok) {
+                    err = "cannot stat " + shared_arena_file;
+                } else if (st.st_size < 0 || (uint64_t) st.st_size != file_bytes) {
+                    err = shared_arena_file + " size mismatch (" + std::to_string((long long) st.st_size) +
+                          " B, expected " + std::to_string((unsigned long long) file_bytes) + " B)";
+                } else if (got_hdr != (ssize_t) sizeof hdr ||
+                           std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 ||
+                           hdr.version != 1 || hdr.header_bytes != kSharedArenaHeaderBytes ||
+                           hdr.arena_bytes != arena_bytes) {
+                    err = shared_arena_file + " has an incompatible or missing header";
+                } else if (hdr.pack_hash != pack_hash) {
+                    char b[256];
+                    std::snprintf(b, sizeof b, "%s pack hash %016llx does not match expected %016llx",
+                                  shared_arena_file.c_str(), (unsigned long long) hdr.pack_hash,
+                                  (unsigned long long) pack_hash);
+                    err = b;
+                } else {
+                    err = shared_arena_file + " is not filled (state=" +
+                          std::to_string((unsigned long long) hdr.reserved[0]) + ")";
+                }
+                return false;
+            }
+        } else if (check_only) {
+            err = shared_arena_file + " does not exist (" + std::strerror(errno) + ")";
+            return false;
+        }
+    }
+
+    // 3. Open or create shared_arena_file; unlink & recreate cleanly on size/header/pack_hash mismatch.
+    int fd = ::open(shared_arena_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        err = "prewarm_shared_arena: cannot open " + shared_arena_file + ": " + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int e = errno;
+        ::close(fd);
+        err = "prewarm_shared_arena: cannot stat " + shared_arena_file + ": " + std::strerror(e);
+        return false;
+    }
+    if (st.st_size > 0) {
+        bool valid_existing = false;
+        if ((uint64_t) st.st_size == file_bytes) {
+            PrewarmHeader hdr{};
+            ssize_t got_hdr = ::pread(fd, &hdr, sizeof hdr, 0);
+            for (int w = 0; w < 20 && got_hdr == (ssize_t) sizeof hdr &&
+                                std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 &&
+                                hdr.magic[0] == 0 && hdr.magic[1] == 0; ++w) {
+                ::usleep(100 * 1000);
+                got_hdr = ::pread(fd, &hdr, sizeof hdr, 0);
+            }
+            if (got_hdr == (ssize_t) sizeof hdr && header_matches(hdr)) {
+                valid_existing = true;
+            }
+        }
+        if (!valid_existing) {
+            ::close(fd);
+            (void) ::unlink(shared_arena_file.c_str());
+            fd = ::open(shared_arena_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                err = "prewarm_shared_arena: cannot recreate " + shared_arena_file + ": " + std::strerror(errno);
+                return false;
+            }
+            if (::fstat(fd, &st) != 0) {
+                const int e = errno;
+                ::close(fd);
+                err = "prewarm_shared_arena: cannot stat recreated " + shared_arena_file + ": " + std::strerror(e);
+                return false;
+            }
+        }
+    }
+    if (st.st_size == 0) {
+        if (::ftruncate(fd, (off_t) file_bytes) != 0) {
+            const int e = errno;
+            ::close(fd);
+            err = "prewarm_shared_arena: cannot size " + shared_arena_file + ": " + std::strerror(e);
+            return false;
+        }
+        PrewarmHeader hdr{};
+        std::memcpy(hdr.magic, kSharedArenaMagic, sizeof hdr.magic);
+        hdr.version = 1;
+        hdr.header_bytes = (uint32_t) kSharedArenaHeaderBytes;
+        hdr.arena_bytes = arena_bytes;
+        hdr.pack_hash = pack_hash;
+        const ssize_t wr = ::pwrite(fd, &hdr, sizeof hdr, 0);
+        if (wr != (ssize_t) sizeof hdr) {
+            const int e = errno;
+            ::close(fd);
+            err = "prewarm_shared_arena: cannot write header to " + shared_arena_file + ": " +
+                  (wr < 0 ? std::string(std::strerror(e)) : std::string("short write"));
+            return false;
+        }
+    }
+#if defined(__linux__)
+    {
+        struct statfs sf{};
+        if (::fstatfs(fd, &sf) == 0 && (unsigned long) sf.f_type == 0x01021994ul) {
+            struct stat st2{};
+            const uint64_t have = ::fstat(fd, &st2) == 0 ? (uint64_t) st2.st_blocks * 512u : 0;
+            const uint64_t need = file_bytes > have ? file_bytes - have : 0;
+            if (need > 0) {
+                detail::HostMemory hm;
+                if (detail::host_available_memory(hm) && need + (2ull << 30) > hm.available) {
+                    ::close(fd);
+                    err = "prewarm_shared_arena: not enough free RAM for " + shared_arena_file +
+                          " (needs " + std::to_string((unsigned long long) (need >> 20)) + " MiB, " +
+                          std::to_string((unsigned long long) (hm.available >> 20)) + " MiB available)";
+                    return false;
+                }
+                const int fe = ::posix_fallocate(fd, 0, (off_t) file_bytes);
+                if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
+                    ::close(fd);
+                    err = "prewarm_shared_arena: posix_fallocate failed on " + shared_arena_file + ": " +
+                          std::strerror(fe);
+                    return false;
+                }
+            }
+        }
+    }
+#endif
+    void* map = ::mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    const int map_err = errno;
+    ::close(fd);
+    if (map == MAP_FAILED) {
+        err = "prewarm_shared_arena: cannot mmap " + shared_arena_file + ": " + std::strerror(map_err);
+        return false;
+    }
+    struct UnmapGuard {
+        void* p = nullptr;
+        uint64_t n = 0;
+        ~UnmapGuard() { if (p != nullptr) ::munmap(p, (size_t) n); }
+    } unmap_guard{map, file_bytes};
+
+    auto* arena_state = reinterpret_cast<std::atomic<uint64_t>*>(
+        static_cast<char*>(map) + offsetof(PrewarmHeader, reserved));
+    uint8_t* dst = static_cast<uint8_t*>(map) + kSharedArenaHeaderBytes;
+
+    // 4. Leader election matching ArenaExpertSource::open().
+    bool arena_leader = false;
+    bool arena_skip = false;
+    {
+        const uint64_t me = arena_this_pid();
+        const auto t_begin = std::chrono::steady_clock::now();
+        for (;;) {
+            uint64_t cur = arena_state->load(std::memory_order_acquire);
+            if (cur == kArenaFilled) { arena_skip = true; break; }
+            if (cur == 0 || cur == me) {
+                if (arena_state->compare_exchange_strong(cur, me, std::memory_order_acq_rel)) {
+                    arena_leader = true;
+                    break;
+                }
+                continue;
+            }
+            if (!arena_pid_alive(cur)) {
+                if (arena_state->compare_exchange_strong(cur, me, std::memory_order_acq_rel)) {
+                    arena_leader = true;
+                    break;
+                }
+                continue;
+            }
+            if (std::chrono::steady_clock::now() - t_begin > std::chrono::minutes(45)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+    if (arena_skip) {
+        if (already_filled != nullptr) *already_filled = true;
+        return true;
+    }
+
+    // 5. Fill the arena with pure-CPU readers (O_DIRECT by default on GGUF unless STRATA_ARENA_DIRECT=0).
+    const int eff_threads = threads > 0
+        ? threads
+        : std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
+    LoadStats ls;
+    if (from_gguf) {
+        ls = load_experts_gguf(gguf_path, dst, lay, eff_threads, /*unbuffered=*/true, /*ready=*/nullptr, /*pad=*/nullptr);
+    } else {
+        std::vector<uint64_t> loff, lbytes;
+        loff.reserve((size_t) lay.n_layers);
+        lbytes.reserve((size_t) lay.n_layers);
+        for (int64_t l = 0; l < lay.n_layers; ++l) {
+            loff.push_back(lay.layer_offset(l));
+            lbytes.push_back(lay.blob_bytes(l) * (uint64_t) lay.n_expert);
+        }
+        ls = load_experts_ranges(experts_path, dst, loff, lbytes, eff_threads, /*chunk=*/8u << 20,
+                                 /*ready=*/nullptr, /*pad=*/nullptr, /*drop_behind=*/true);
+    }
+    if (!ls.ok || ls.bytes != want) {
+        if (arena_leader) arena_state->store(0, std::memory_order_release);
+        err = "prewarm_shared_arena: expert load failed: " +
+              (ls.error.empty() ? ("read " + std::to_string(ls.bytes) + " B of " + std::to_string(want) + " B") : ls.error);
+        return false;
+    }
+    if (arena_leader) arena_state->store(kArenaFilled, std::memory_order_release);
+    return true;
+#endif
 }
 
 bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads,
@@ -7371,14 +7862,24 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const char* defer_env = std::getenv("STRATA_DEFERRED_REGISTER");
     const bool deferred = !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 && shared_arena_file.empty() &&
                           (defer_env != nullptr && defer_env[0] != 0 && defer_env[0] != '0');
+    const bool cold_bg_reg = false;
 #else
     const bool deferred = false;
+    // Linux cold load (#1): defer per-layer cudaHostRegister until after READY (reusing start_shared_bg_reg /
+    // dev_slice_atomic_), avoiding ~7.8s of single-threaded zero-page faulting in cudaHostRegister before the
+    // 16-thread disk read overwrites every page. Opt-out: STRATA_ARENA_COLD_BG_REG=0.
+    const char* cold_bg_env = std::getenv("STRATA_ARENA_COLD_BG_REG");
+    const bool cold_bg_opt_in = (cold_bg_env == nullptr || cold_bg_env[0] == '\0' || std::atoi(cold_bg_env) != 0);
+    const bool cold_bg_reg = cold_bg_opt_in && !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 &&
+                             !padded_ && !arena_no_register();
 #endif
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)
-                   : deferred ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{})
-                              : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
-                                                shared_arena_file, pack_hash);
+                   : (deferred || cold_bg_reg)
+                             ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{},
+                                               shared_arena_file, pack_hash)
+                             : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
+                                               shared_arena_file, pack_hash);
     if (!a->valid()) {
         const std::string why = a->note;
         delete a;
@@ -7465,8 +7966,25 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                                      /*drop_behind=*/strata::core::page_cache_drop::enabled());   // integrated gfx11 under Linux
     }
     if (reg.joinable()) reg.join();
-    std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n", unbuffered ? "unbuffered" : "through the file cache",
-                 why.c_str());
+    {
+        bool log_unbuffered = unbuffered;
+        std::string log_why = why;
+#if defined(__linux__) && defined(O_DIRECT)
+        if (from_gguf) {
+            if (const char* env_dir = std::getenv("STRATA_ARENA_DIRECT"); env_dir != nullptr && *env_dir) {
+                if (std::strcmp(env_dir, "1") == 0) {
+                    log_unbuffered = true;
+                    log_why = "STRATA_ARENA_DIRECT=1 (O_DIRECT)";
+                } else if (std::strcmp(env_dir, "0") == 0) {
+                    log_unbuffered = false;
+                    log_why = "STRATA_ARENA_DIRECT=0 (buffered)";
+                }
+            }
+        }
+#endif
+        std::fprintf(stderr, "strata generate: expert arena read %s (%s)\n",
+                     log_unbuffered ? "unbuffered" : "through the file cache", log_why.c_str());
+    }
     if (!st.ok) {
         if (arena_leader) arena_state->store(0, std::memory_order_release);   // (somebody else may try)
         delete a;
@@ -7510,53 +8028,71 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     }
     arena_ = a;
     base_ = a->data();
-    pinned_bytes_ = a->registered_bytes;
     // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses
     dev_slice_.clear();
     slice_bytes_ = a->slice_bytes;
     pin_start_.clear(); pin_end_.clear(); pin_dev_.clear(); layer_pcie_.clear();
     ranges_ = false;
-    if (a->by_need) {
-        // device alias of each registered range's start (device_alias adds the blob's distance from it); one
-        // refusal drops the whole table: no PCIe share rather than a wrong pointer
-        ranges_ = true;
-        for (const auto& r : a->pin_ranges) {
-            void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, (void*) (base_ + r.first), 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                ranges_ = false;
-                break;
+    if (cold_bg_reg) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        int reg_threads = std::max(1, std::min(4, (int) std::thread::hardware_concurrency()));
+        if (const char* rt = std::getenv("STRATA_ARENA_REG_THREADS"); rt != nullptr && *rt)
+            reg_threads = std::max(1, std::min(16, std::atoi(rt)));
+        dev_slice_atomic_.reset(new std::atomic<const uint8_t*>[(size_t) n_layers]);
+        dev_slice_atomic_n_ = n_layers;
+        for (int64_t l = 0; l < n_layers; ++l)
+            dev_slice_atomic_[(size_t) l].store(nullptr, std::memory_order_relaxed);
+        async_reg_dev_ = dev;
+        async_reg_threads_ = reg_threads;
+        async_bg_mode_ = 2;
+        bg_reg_pending_ = true;
+        pinned_bytes_ = want;
+        note_ = "cudaHostRegister per layer (deferred post-READY, cold load): " + a->note;
+    } else {
+        pinned_bytes_ = a->registered_bytes;
+        if (a->by_need) {
+            // device alias of each registered range's start (device_alias adds the blob's distance from it); one
+            // refusal drops the whole table: no PCIe share rather than a wrong pointer
+            ranges_ = true;
+            for (const auto& r : a->pin_ranges) {
+                void* d = nullptr;
+                if (cudaHostGetDevicePointer(&d, (void*) (base_ + r.first), 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ranges_ = false;
+                    break;
+                }
+                pin_start_.push_back(r.first);
+                pin_end_.push_back(r.first + r.second);
+                pin_dev_.push_back((const uint8_t*) d);
             }
-            pin_start_.push_back(r.first);
-            pin_end_.push_back(r.first + r.second);
-            pin_dev_.push_back((const uint8_t*) d);
-        }
-        if (!ranges_) {
-            pin_start_.clear(); pin_end_.clear(); pin_dev_.clear();
-            pinned_bytes_ = 0;
-        } else {
-            layer_pcie_.assign((size_t) n_layers, 0);
-            n_expert_ = n_expert;   // pinned() reads it; the common tail below sets the same value
-            for (int64_t l = 0; l < n_layers; ++l)
-                for (int64_t e = 0; e < n_expert && !layer_pcie_[(size_t) l]; ++e)
-                    layer_pcie_[(size_t) l] = pinned(l, e) ? 1 : 0;
-        }
-    } else if (a->registered_bytes > 0) {
-        std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
-        for (uint64_t off : starts) {
-            void* d = nullptr;
-            if (cudaHostGetDevicePointer(&d, (void*) (base_ + off), 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                dev_slice_.clear();
-                break;
+            if (!ranges_) {
+                pin_start_.clear(); pin_end_.clear(); pin_dev_.clear();
+                pinned_bytes_ = 0;
+            } else {
+                layer_pcie_.assign((size_t) n_layers, 0);
+                n_expert_ = n_expert;   // pinned() reads it; the common tail below sets the same value
+                for (int64_t l = 0; l < n_layers; ++l)
+                    for (int64_t e = 0; e < n_expert && !layer_pcie_[(size_t) l]; ++e)
+                        layer_pcie_[(size_t) l] = pinned(l, e) ? 1 : 0;
             }
-            dev_slice_.push_back((const uint8_t*) d);
+        } else if (a->registered_bytes > 0) {
+            std::vector<uint64_t> starts = a->slice_bytes > 0 ? a->slice_starts : std::vector<uint64_t>{0};
+            for (uint64_t off : starts) {
+                void* d = nullptr;
+                if (cudaHostGetDevicePointer(&d, (void*) (base_ + off), 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    dev_slice_.clear();
+                    break;
+                }
+                dev_slice_.push_back((const uint8_t*) d);
+            }
         }
+        note_ = a->note;
     }
     blobs_ = n_layers * n_expert;
     n_expert_ = n_expert;
     reads_ = 0;
-    note_ = a->note;
     gib_per_s_ = st.gib_per_second();
     load_seconds_ = st.seconds;
     load_read_s_ = st.read_seconds;

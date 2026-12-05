@@ -8122,6 +8122,35 @@ int main(int argc, char** argv) {
     }();
     const int batch_mtp_max_d = batch_mtp_draft_cfg < 0 ? std::max(1, std::min(3, o.spec - 1))
                                                         : std::max(1, std::min(batch_mtp_draft_cfg, std::max(1, o.spec - 1)));
+    // Overlap MTP file reads (dense.bin + experts.bin) and native head page-cache readahead with
+    // session KV allocation (330-950 ms of cudaHostRegister). Zero CUDA calls on these helper threads,
+    // so GPU allocation order and ExpertCache auto-sizing are unchanged.
+    strata::core::MtpDrafter mtp;
+    if (!o.mtp.empty() && o.spec >= 2) mtp.prefetch_files_async(o.mtp);
+    struct HeadPrefetchGuard {
+        std::thread thr;
+        void join() { if (thr.joinable()) thr.join(); }
+        ~HeadPrefetchGuard() { join(); }
+    } head_prefetch;
+#if defined(__linux__)
+    if (!o.native_head_gguf.empty() && !o.native_head_shards.empty() && !multi_gpu) {
+        const char* hp_env = std::getenv("STRATA_ASYNC_HEAD_PREFETCH");
+        if (hp_env == nullptr || hp_env[0] == '\0' || std::atoi(hp_env) != 0) {
+            const std::vector<std::string> shards_copy = o.native_head_shards;
+            head_prefetch.thr = std::thread([shards_copy]() {
+                try {
+                    const strata::GgufModel model(shards_copy);
+                    size_t at = 0;
+                    const strata::TensorInfo* tensor = model.find("output.weight", &at);
+                    if (tensor && model.in_bounds(*tensor, at)) {
+                        const strata::GgufFile& gguf = model.shard(at);
+                        strata::platform::advise_willneed(gguf.tensor_data(*tensor), strata::tensor_payload_bytes(*tensor));
+                    }
+                } catch (...) {}
+            });
+        }
+    }
+#endif
     {
         const strata::core::OnDevice on0(primary_device);   // STRATA_PRIMARY_DEVICE (upstream: a literal 0)
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
@@ -8567,7 +8596,7 @@ int main(int argc, char** argv) {
     }
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
-    strata::core::MtpDrafter mtp;
+    // (`mtp` is declared before session_init so its pure-host file prefetch overlaps with KV allocation.)
 #if defined(STRATA_HAVE_DFLASH2)
     strata::core::Dflash2Drafter df2;   // --draft dflash2
     bool use_df2 = false;
@@ -8634,6 +8663,7 @@ int main(int argc, char** argv) {
                                      "need about %.2f GiB: this start runs without the draft layer (decode is slower; STRATA_MTP_KEEP=1 keeps it)\n",
                              card.c_str(), (double) free_now / 1073741824.0, (double) layer_b / 1073741824.0, (double) head_b / 1073741824.0, (double) need / 1073741824.0);
                 o.mtp.clear();
+                mtp.cancel_prefetch();
             }
         }
         // DFlash2 alone (--draft-fallback none, what Auto passes) on a stage that cannot hold it: no drafter, said in one line, instead of a start that ends
@@ -8664,6 +8694,7 @@ int main(int argc, char** argv) {
         if (o.spec < 2) {
             std::fprintf(stderr, "strata generate: --mtp is ignored without --spec T (T >= 2)\n");
             o.mtp.clear();
+            mtp.cancel_prefetch();
         }
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (!o.mtp.empty()) {
@@ -8818,6 +8849,7 @@ int main(int argc, char** argv) {
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
     strata::core::NativeHead native_head;
+    head_prefetch.join();
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err, o.peer_device)) {
@@ -8891,6 +8923,18 @@ int main(int argc, char** argv) {
         prefill_head_alias_bound = true;
         std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
                      (unsigned long long) native_head.weight_bytes());
+    }
+    // Overlap pure-CPU Q6_K->Q4_0 draft head host quantization (~450 ms) with arena load / cache_prefill.
+    // Zero CUDA calls on the worker thread; VRAM allocation stays inside mtp.bind() so auto-cache sizing is unchanged.
+    if (!o.mtp.empty() && !prefill_head_alias_bound && !o.native_head_shards.empty()) {
+        const strata::core::NativeHead* h_async = last_st ? &last_st->head : &native_head;
+        if (h_async != nullptr && h_async->loaded()) {
+            const int hw = std::max<int>(1, (int) std::thread::hardware_concurrency());
+            const int q4_thr = (early_shared_arena || o.mmap_experts)
+                                   ? std::min<int>(16, hw)
+                                   : std::max<int>(2, std::min<int>(8, hw / 2));
+            mtp.start_q4_head_async(o.native_head_shards, n_vocab, h_async->type(), h_async->row_bytes(), q4_thr);
+        }
     }
     // Create the additional contexts after MTP has secured CUDA0 memory, but
     // before the host arena maps its expert pages into their address spaces.
@@ -9690,8 +9734,8 @@ int main(int argc, char** argv) {
             }
         }
         // Deferred post-READY cudaHostRegister(46.84 GiB) allocates ~90-144 MiB of driver GPU page tables;
-        // price +128 MiB here so post-registration free VRAM stays safely above the reserve.
-        if (early_shared_arena && arena_src.bg_reg_pending()) {
+        // price +128 MiB here so post-registration free VRAM stays safely above the reserve (both warm & cold).
+        if (srcp == &arena_src && arena_src.bg_reg_pending()) {
             late_mib += 128;
         }
 #endif
@@ -17336,7 +17380,7 @@ int main(int argc, char** argv) {
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
-        if (early_shared_arena) arena_src.start_shared_bg_reg();
+        if (srcp == &arena_src && arena_src.bg_reg_pending()) arena_src.start_shared_bg_reg();
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
@@ -25366,7 +25410,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
-        if (early_shared_arena) arena_src.start_shared_bg_reg();
+        if (srcp == &arena_src && arena_src.bg_reg_pending()) arena_src.start_shared_bg_reg();
         mem_mark("the prompt path's buffers");
         if (std::getenv("STRATA_TRACE") != nullptr) {   // what the buffers of this chunk take, and (Windows) the commit left
             std::fprintf(stderr, "strata trace: the prompt path's own buffers for a %lld-token chunk: %lld MiB (bytes_needed_owned)", (long long) o.prefill_chunk,
@@ -25479,6 +25523,7 @@ int main(int argc, char** argv) {
         kvg_start(xcache.slots());
         if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
     }
+    if (srcp == &arena_src && arena_src.bg_reg_pending()) arena_src.start_shared_bg_reg();
     for (int64_t pos = pos_start;; ++pos) {
         // plan v0.3 P6: a native pack's last prompt token is the first verify window (T = 1)
         if (native_pack) { spec_pos = pos; break; }

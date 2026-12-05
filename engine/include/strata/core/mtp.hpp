@@ -32,6 +32,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::core {
@@ -49,6 +50,18 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB (Q2_0) or ~1.6 GB (Q4_0 / IQ4_NL).
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// Pre-reads rt_dir/dense.txt, dense.bin, and experts.bin on a background CPU thread (zero CUDA calls)
+    /// so disk/page-cache I/O overlaps with earlier startup work (e.g. session KV allocation).
+    /// Opt-out: STRATA_ASYNC_MTP_PREFETCH=0 (default ON).
+    void prefetch_files_async(const std::string& rt_dir);
+    /// Joins any in-flight file prefetch and frees its host buffers (e.g. when MTP is disabled before load()).
+    void cancel_prefetch();
+    /// Starts pure-CPU host Q4_0 quantization of the draft head subset directly from `head_shards` on a background
+    /// CPU thread (zero CUDA calls), overlapping ~450 ms of Q6_K->Q4_0 host work with arena / cache_prefill.
+    /// All VRAM allocations (cudaMalloc + H2D upload) remain inside bind() at the exact same point so VRAM
+    /// auto-cache sizing is unchanged. Opt-out: STRATA_ASYNC_MTP_Q4_HEAD=0 (default ON).
+    void start_q4_head_async(const std::vector<std::string>& head_shards, int64_t n_vocab, int expected_head_type,
+                             size_t expected_row_bytes, int max_threads = 0);
     /// Estimated VRAM reserve (MiB) for the layer split search before `load()` runs: returns `base_mib` (1000 MiB)
     /// for legacy Q2_0 packs and scales up by the extra expert bytes for larger native packs (e.g. ~1675 MiB for Q4_0 / IQ4_NL).
     static int64_t reserve_mib(const std::string& rt_dir, int64_t base_mib = 1000);
@@ -339,7 +352,37 @@ private:
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     bool make_q4_dense(const std::vector<Tensor>& all_tensors, const std::vector<uint8_t>& blob, std::string& err);
     bool make_hc_q8_dense(const std::vector<Tensor>& all_tensors, const std::vector<uint8_t>& blob, std::string& err);
+    bool upload_q4_head_host(const std::vector<uint8_t>& dst, size_t in_row, bool from_async, std::string& err);
     bool make_q4_head(std::string& err);
+    // Async pre-arena file prefetch (prefetch_files_async -> load(); zero CUDA calls).
+    struct PrefetchedFiles {
+        std::string rt_dir;
+        bool dense_ok = false;
+        std::vector<Tensor> all_tensors;
+        std::vector<uint8_t> dense_blob;
+        bool experts_ok = false;
+        bool experts_mmap = false;
+        void* experts_ptr = nullptr;
+        uint64_t experts_bytes = 0;
+        std::vector<uint8_t> experts_vec;
+        void release();
+        ~PrefetchedFiles() { release(); }
+    };
+    std::thread prefetch_thr_;
+    PrefetchedFiles prefetched_;
+    bool experts_host_mmap_ = false;
+    uint64_t experts_host_mmap_bytes_ = 0;
+    // Async host Q4_0 draft head quantization (start_q4_head_async -> bind(); zero CUDA calls).
+    struct AsyncQ4Head {
+        bool ok = false;
+        int head_type = -1;
+        size_t in_row = 0;
+        std::string vocab_path;
+        std::vector<int32_t> dvocab;
+        std::vector<uint8_t> dst;
+    };
+    std::thread q4_head_thr_;
+    AsyncQ4Head q4_head_prep_;
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;

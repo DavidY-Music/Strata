@@ -11,6 +11,10 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/peer_experts.hpp"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/platform/home_cpus.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -40,6 +44,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +54,11 @@
 #include <sstream>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "strata/platform/cpu_relax.hpp"
 
 // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load: with the Strata quant layer (STRATA_OWN_CPU_QUANT) or, as
@@ -121,6 +131,92 @@ bool mtp_compact_dense_on() {
     }();
     return on;
 }
+
+bool async_q4_head_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ASYNC_MTP_Q4_HEAD");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool async_mtp_prefetch_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_ASYNC_MTP_PREFETCH");
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+void parallel_memcpy_mtp(void* dst, const void* src, uint64_t bytes) {
+    constexpr uint64_t kMinParallel = 16ull << 20;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned n_thr = (bytes >= kMinParallel && hw > 1) ? std::min(8u, hw) : 1u;
+    if (n_thr <= 1) {
+        std::memcpy(dst, src, (size_t) bytes);
+        return;
+    }
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    const uint64_t chunk = (bytes + n_thr - 1) / n_thr;
+    std::vector<std::thread> pool;
+    pool.reserve(n_thr - 1);
+    for (unsigned t = 1; t < n_thr; ++t) {
+        const uint64_t off = (uint64_t) t * chunk;
+        if (off >= bytes) break;
+        const uint64_t len = std::min(chunk, bytes - off);
+        pool.emplace_back([d, s, off, len] {
+            strata::platform::widen_to_home();
+            std::memcpy(d + off, s + off, (size_t) len);
+        });
+    }
+    std::memcpy(d, s, (size_t) std::min(chunk, bytes));
+    for (auto& th : pool) th.join();
+}
+
+#if defined(__linux__)
+bool pread_file_parallel(const std::string& path, void* dst, uint64_t bytes) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct FdCloser {
+        int fd;
+        ~FdCloser() { if (fd >= 0) ::close(fd); }
+    } closer{fd};
+    strata::platform::advise_willneed(fd, 0, bytes);
+    auto* out = static_cast<uint8_t*>(dst);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned n_thr = (bytes >= (32ull << 20) && hw > 1) ? std::min(4u, hw) : 1u;
+    std::atomic<bool> failed{false};
+    auto worker = [&](unsigned tid) {
+        if (tid > 0) strata::platform::widen_to_home();
+        const uint64_t off0 = (bytes * tid) / n_thr;
+        const uint64_t off1 = (bytes * (tid + 1)) / n_thr;
+        uint64_t pos = off0;
+        while (pos < off1 && !failed.load(std::memory_order_relaxed)) {
+            const size_t want = (size_t) std::min<uint64_t>(4ull << 20, off1 - pos);
+            const ssize_t got = ::pread(fd, out + pos, want, (off_t) pos);
+            if (got > 0) {
+                pos += (uint64_t) got;
+            } else if (got < 0 && errno == EINTR) {
+                continue;
+            } else {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+    if (n_thr <= 1) {
+        worker(0);
+    } else {
+        std::vector<std::thread> ths;
+        ths.reserve(n_thr - 1);
+        for (unsigned t = 1; t < n_thr; ++t) ths.emplace_back(worker, t);
+        worker(0);
+        for (auto& th : ths) th.join();
+    }
+    return !failed.load(std::memory_order_relaxed);
+}
+#endif
 
 int mtp_expert_slots_env() {
 #if defined(STRATA_GPU_METAL)
@@ -331,6 +427,9 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 }
 
 MtpDrafter::~MtpDrafter() {
+    if (prefetch_thr_.joinable()) prefetch_thr_.join();
+    if (q4_head_thr_.joinable()) q4_head_thr_.join();
+    prefetched_.release();
     if (cs_) cudaStreamSynchronize(cs_);
     if (owns_weights_ && eptr_dev_ != nullptr && (mtp_cache_hits_ + mtp_cache_misses_) > 0) {
         const int64_t tot = mtp_cache_hits_ + mtp_cache_misses_;
@@ -369,7 +468,18 @@ MtpDrafter::~MtpDrafter() {
     }
     if (owns_weights_ && experts_) cudaFree(experts_);
     if (owns_weights_ && eptr_dev_) cudaFree(eptr_dev_);
-    if (owns_weights_ && experts_host_mapped_) cudaFreeHost(experts_host_mapped_);
+    if (owns_weights_ && experts_host_mapped_) {
+#if defined(__linux__)
+        if (experts_host_mmap_) {
+            (void) cudaHostUnregister(experts_host_mapped_);
+            munmap(experts_host_mapped_, (size_t) experts_host_mmap_bytes_);
+        } else {
+            cudaFreeHost(experts_host_mapped_);
+        }
+#else
+        cudaFreeHost(experts_host_mapped_);
+#endif
+    }
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
@@ -648,6 +758,14 @@ bool MtpDrafter::make_q4_head(std::string& err) {
         }
         free_scratch();
     }
+    return upload_q4_head_host(dst, in_row, /*from_async=*/false, err);
+#else
+    err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
+    return false;
+#endif
+}
+
+bool MtpDrafter::upload_q4_head_host(const std::vector<uint8_t>& dst, size_t in_row, bool from_async, std::string& err) {
     if (cudaMalloc((void**) &dhead_, dst.size()) != cudaSuccess) {
         err = "mtp: the draft head does not fit";
         return false;
@@ -676,13 +794,97 @@ bool MtpDrafter::make_q4_head(std::string& err) {
     }
     dhead_type_ = GGML_Q4_0;
     vram_ += (uint64_t) dst.size();
-    std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB VRAM, was %.1f)\n",
+    std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB VRAM, was %.1f)%s\n",
                  (long long) n_dvocab_, (double) dst.size() / 1048576.0,
-                 (double) ((size_t) n_dvocab_ * in_row) / 1048576.0);
+                 (double) ((size_t) n_dvocab_ * in_row) / 1048576.0,
+                 from_async ? " [async host]" : "");
     return true;
+}
+
+void MtpDrafter::PrefetchedFiles::release() {
+    dense_ok = false;
+    all_tensors.clear();
+    std::vector<uint8_t>().swap(dense_blob);
+    experts_ok = false;
+    if (experts_ptr != nullptr) {
+#if defined(__linux__)
+        if (experts_mmap) munmap(experts_ptr, (size_t) experts_bytes);
+#endif
+        experts_ptr = nullptr;
+    }
+    experts_mmap = false;
+    experts_bytes = 0;
+    std::vector<uint8_t>().swap(experts_vec);
+    rt_dir.clear();
+}
+
+void MtpDrafter::cancel_prefetch() {
+    if (prefetch_thr_.joinable()) prefetch_thr_.join();
+    prefetched_.release();
+}
+
+void MtpDrafter::prefetch_files_async(const std::string& rt_dir) {
+#if defined(STRATA_GPU_METAL)
+    (void) rt_dir;
+    return;
 #else
-    err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
-    return false;
+    if (!async_mtp_prefetch_on() || rt_dir.empty()) return;
+    cancel_prefetch();
+    prefetch_thr_ = std::thread([this, rt_dir]() {
+        strata::platform::widen_to_home();
+        prefetched_.rt_dir = rt_dir;
+        // 1. Pre-parse dense.txt and pre-read dense.bin (~111 MiB)
+        {
+            std::ifstream idx(rt_dir + "/dense.txt");
+            if (idx) {
+                std::vector<Tensor> ts;
+                std::string line;
+                bool ok = true;
+                while (std::getline(idx, line)) {
+                    if (line.empty()) continue;
+                    std::istringstream is(line);
+                    Tensor t;
+                    is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
+                    if (!is) { ok = false; break; }
+                    ts.push_back(std::move(t));
+                }
+                std::vector<uint8_t> blob;
+                if (ok && read_file(rt_dir + "/dense.bin", blob)) {
+                    prefetched_.all_tensors = std::move(ts);
+                    prefetched_.dense_blob = std::move(blob);
+                    prefetched_.dense_ok = true;
+                }
+            }
+        }
+        // 2. Pre-read experts.bin (~675 MiB): on Linux CUDA, allocate 2 MiB THP anonymous mmap so
+        // partial-residency load() can cudaHostRegister in-place with zero memcpy and ~338 huge pages.
+        uint64_t exp_bytes = 0;
+        const std::string exp_path = rt_dir + "/experts.bin";
+        if (file_size_bytes(exp_path, exp_bytes) && exp_bytes > 0) {
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            void* m = mmap(nullptr, (size_t) exp_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+                (void) madvise(m, (size_t) exp_bytes, MADV_HUGEPAGE);
+#endif
+                if (pread_file_parallel(exp_path, m, exp_bytes)) {
+                    prefetched_.experts_ptr = m;
+                    prefetched_.experts_mmap = true;
+                    prefetched_.experts_bytes = exp_bytes;
+                    prefetched_.experts_ok = true;
+                    return;
+                }
+                munmap(m, (size_t) exp_bytes);
+            }
+#endif
+            std::vector<uint8_t> ev;
+            if (read_file(exp_path, ev) && ev.size() == (size_t) exp_bytes) {
+                prefetched_.experts_vec = std::move(ev);
+                prefetched_.experts_bytes = exp_bytes;
+                prefetched_.experts_ok = true;
+            }
+        }
+    });
 #endif
 }
 
@@ -739,20 +941,34 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     uint64_t dense_file_bytes = 0;
     // ---- the index and the dense weights
     if (shared == nullptr) {
-        std::ifstream idx(rt_dir + "/dense.txt");
-        if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
+        if (prefetch_thr_.joinable()) prefetch_thr_.join();
+        if (prefetched_.rt_dir != rt_dir) prefetched_.release();
+    }
+    struct PrefetchGuard {
+        PrefetchedFiles& p;
+        ~PrefetchGuard() { p.release(); }
+    } pf_guard{prefetched_};
+    if (shared == nullptr) {
         std::vector<Tensor> all_tensors;
-        std::string line;
-        while (std::getline(idx, line)) {
-            if (line.empty()) continue;
-            std::istringstream is(line);
-            Tensor t;
-            is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
-            if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
-            all_tensors.push_back(t);
-        }
         std::vector<uint8_t> blob;
-        if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
+        if (prefetched_.dense_ok) {
+            all_tensors = std::move(prefetched_.all_tensors);
+            blob = std::move(prefetched_.dense_blob);
+            prefetched_.dense_ok = false;
+        } else {
+            std::ifstream idx(rt_dir + "/dense.txt");
+            if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
+            std::string line;
+            while (std::getline(idx, line)) {
+                if (line.empty()) continue;
+                std::istringstream is(line);
+                Tensor t;
+                is >> t.name >> t.kind >> t.rows >> t.cols >> t.off >> t.bytes;
+                if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
+                all_tensors.push_back(t);
+            }
+            if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
+        }
         dense_file_bytes = (uint64_t) blob.size();
         const bool compact_dense = mtp_compact_dense_on();
         const bool want_hc_q8 = mtp_hc_q8_on() && strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
@@ -887,36 +1103,94 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                   std::to_string(bytes) + " B" + (native_experts_ ? "" : "; missing experts.txt?") + ")";
             return false;
         }
-        // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
-        // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
-        FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
-        if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
+        const bool have_pf_exp = prefetched_.experts_ok && prefetched_.experts_bytes == bytes &&
+                                 (prefetched_.experts_ptr != nullptr || prefetched_.experts_vec.size() == (size_t) bytes);
+        const uint8_t* pf_exp_src = have_pf_exp
+            ? (prefetched_.experts_ptr != nullptr ? static_cast<const uint8_t*>(prefetched_.experts_ptr)
+                                                  : prefetched_.experts_vec.data())
+            : nullptr;
+        FILE* f = nullptr;
         struct Closer {
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
-        } closer{f};
+        } closer{nullptr};
+        if (!have_pf_exp) {
+            // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
+            // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
+            f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
+            if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
+            closer.f = f;
 #if !defined(_WIN32)
-        strata::platform::advise_willneed(fileno(f), 0, bytes);
+            strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
+        }
         const int req_slots = mtp_expert_slots_env();
         bool partial_ok = false;
         if (req_slots >= 1 && req_slots < (int) g.n_expert) {
             const uint64_t vram_exp_bytes = (uint64_t) req_slots * expert_blob_bytes_;
             const uint64_t eptr_bytes = (uint64_t) g.n_expert * sizeof(unsigned long long);
-            const unsigned map_flags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
-            if (cudaHostAlloc(&experts_host_mapped_, (size_t) bytes, map_flags) == cudaSuccess &&
-                cudaHostGetDevicePointer((void**) &experts_host_dev_, experts_host_mapped_, 0) == cudaSuccess &&
-                cudaMalloc((void**) &experts_, (size_t) vram_exp_bytes) == cudaSuccess &&
-                cudaMalloc((void**) &eptr_dev_, (size_t) eptr_bytes) == cudaSuccess) {
-                uint8_t* dst_h = (uint8_t*) experts_host_mapped_;
-                constexpr uint64_t kReadChunk = 64ull << 20;
-                for (uint64_t off = 0; off < bytes;) {
-                    const uint64_t n = std::min<uint64_t>(kReadChunk, bytes - off);
-                    if (std::fread(dst_h + off, 1, (size_t) n, f) != (size_t) n) {
-                        err = "mtp: experts.bin is truncated";
-                        return false;
+            bool mapped_ready = false;
+            bool mapped_already_filled = false;
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+            // Zero-copy Linux THP fast path: register the pre-read 2 MiB THP anonymous mmap in place.
+            if (have_pf_exp && prefetched_.experts_mmap && prefetched_.experts_ptr != nullptr) {
+                const unsigned reg_flags = cudaHostRegisterMapped | (peer_portable() ? cudaHostRegisterPortable : 0);
+                if (cudaHostRegister(prefetched_.experts_ptr, (size_t) bytes, reg_flags) == cudaSuccess) {
+                    if (cudaHostGetDevicePointer((void**) &experts_host_dev_, prefetched_.experts_ptr, 0) == cudaSuccess &&
+                        cudaMalloc((void**) &experts_, (size_t) vram_exp_bytes) == cudaSuccess &&
+                        cudaMalloc((void**) &eptr_dev_, (size_t) eptr_bytes) == cudaSuccess) {
+                        experts_host_mapped_ = prefetched_.experts_ptr;
+                        experts_host_mmap_ = true;
+                        experts_host_mmap_bytes_ = bytes;
+                        prefetched_.experts_ptr = nullptr;
+                        prefetched_.experts_mmap = false;
+                        prefetched_.experts_ok = false;
+                        pf_exp_src = nullptr;
+                        mapped_ready = true;
+                        mapped_already_filled = true;
+                    } else {
+                        (void) cudaGetLastError();
+                        if (eptr_dev_) { cudaFree(eptr_dev_); eptr_dev_ = nullptr; }
+                        if (experts_) { cudaFree(experts_); experts_ = nullptr; }
+                        (void) cudaHostUnregister(prefetched_.experts_ptr);
+                        experts_host_dev_ = nullptr;
                     }
-                    off += n;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#endif
+            if (!mapped_ready) {
+                const unsigned map_flags = cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0);
+                if (cudaHostAlloc(&experts_host_mapped_, (size_t) bytes, map_flags) == cudaSuccess &&
+                    cudaHostGetDevicePointer((void**) &experts_host_dev_, experts_host_mapped_, 0) == cudaSuccess &&
+                    cudaMalloc((void**) &experts_, (size_t) vram_exp_bytes) == cudaSuccess &&
+                    cudaMalloc((void**) &eptr_dev_, (size_t) eptr_bytes) == cudaSuccess) {
+                    mapped_ready = true;
+                } else {
+                    (void) cudaGetLastError();
+                    if (eptr_dev_) { cudaFree(eptr_dev_); eptr_dev_ = nullptr; }
+                    if (experts_) { cudaFree(experts_); experts_ = nullptr; }
+                    if (experts_host_mapped_) { cudaFreeHost(experts_host_mapped_); experts_host_mapped_ = nullptr; }
+                    experts_host_dev_ = nullptr;
+                }
+            }
+            if (mapped_ready) {
+                if (!mapped_already_filled) {
+                    if (pf_exp_src != nullptr) {
+                        parallel_memcpy_mtp(experts_host_mapped_, pf_exp_src, bytes);
+                    } else {
+                        uint8_t* dst_h = (uint8_t*) experts_host_mapped_;
+                        constexpr uint64_t kReadChunk = 64ull << 20;
+                        for (uint64_t off = 0; off < bytes;) {
+                            const uint64_t n = std::min<uint64_t>(kReadChunk, bytes - off);
+                            if (std::fread(dst_h + off, 1, (size_t) n, f) != (size_t) n) {
+                                err = "mtp: experts.bin is truncated";
+                                return false;
+                            }
+                            off += n;
+                        }
+                    }
                 }
                 if (cudaMemcpy(experts_, experts_host_mapped_, (size_t) vram_exp_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "mtp: uploading initial partial-residency experts failed";
@@ -946,14 +1220,10 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 }
                 vram_ += vram_exp_bytes + eptr_bytes;
                 partial_ok = true;
-                std::fprintf(stderr, "strata mtp: partial-residency expert cache: %d/%lld slots in VRAM (%.1f MiB saved -> main expert cache), cold experts zero-copy mapped\n",
-                             req_slots, (long long) g.n_expert, (double) (bytes - vram_exp_bytes) / 1048576.0);
+                std::fprintf(stderr, "strata mtp: partial-residency expert cache: %d/%lld slots in VRAM (%.1f MiB saved -> main expert cache), cold experts zero-copy mapped%s\n",
+                             req_slots, (long long) g.n_expert, (double) (bytes - vram_exp_bytes) / 1048576.0,
+                             mapped_already_filled ? " (THP prefetched)" : "");
             } else {
-                (void) cudaGetLastError();
-                if (eptr_dev_) { cudaFree(eptr_dev_); eptr_dev_ = nullptr; }
-                if (experts_) { cudaFree(experts_); experts_ = nullptr; }
-                if (experts_host_mapped_) { cudaFreeHost(experts_host_mapped_); experts_host_mapped_ = nullptr; }
-                experts_host_dev_ = nullptr;
                 std::fprintf(stderr, "strata mtp: STRATA_MTP_EXPERT_SLOTS=%d mapped allocation failed; falling back to all %lld experts in VRAM\n",
                              req_slots, (long long) g.n_expert);
             }
@@ -961,15 +1231,32 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (!partial_ok) {
             experts_slots_ = (int) g.n_expert;
             if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
-            std::vector<uint8_t> chunk(64u << 20);
-            for (uint64_t off = 0; off < bytes;) {
-                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-                if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
-                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-                off += n;
+            if (pf_exp_src != nullptr) {
+                const uint64_t up_chunk = std::min<uint64_t>(bytes, 32ull << 20);
+                uint8_t* h_up = nullptr;
+                if (cudaMallocHost((void**) &h_up, (size_t) up_chunk) == cudaSuccess) {
+                    for (uint64_t off = 0; off < bytes; off += up_chunk) {
+                        const uint64_t n = std::min<uint64_t>(up_chunk, bytes - off);
+                        parallel_memcpy_mtp(h_up, pf_exp_src + off, n);
+                        cudaMemcpy(experts_ + off, h_up, (size_t) n, cudaMemcpyHostToDevice);
+                    }
+                    cudaFreeHost(h_up);
+                } else {
+                    (void) cudaGetLastError();
+                    cudaMemcpy(experts_, pf_exp_src, (size_t) bytes, cudaMemcpyHostToDevice);
+                }
+            } else {
+                std::vector<uint8_t> chunk(64u << 20);
+                for (uint64_t off = 0; off < bytes;) {
+                    const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+                    if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                    cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+                    off += n;
+                }
             }
             vram_ += bytes;
         }
+        prefetched_.release();
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -1439,6 +1726,82 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 }
 }  // namespace
 
+void MtpDrafter::start_q4_head_async(const std::vector<std::string>& head_shards, int64_t n_vocab,
+                                     int expected_head_type, size_t expected_row_bytes, int max_threads) {
+#if defined(STRATA_MTP_Q4) && !defined(STRATA_GPU_METAL)
+    if (!async_q4_head_on() || !q4_head_ || !owns_draft_head_ || dhead_ != nullptr || full_head_env()) return;
+    if (g_ == nullptr || g_->n_embd <= 0 || (g_->n_embd % 32) != 0) return;
+    if (head_shards.empty() || n_vocab <= 0 || expected_head_type < 0 || expected_row_bytes == 0) return;
+    if (q4_head_thr_.joinable()) q4_head_thr_.join();
+    q4_head_prep_ = AsyncQ4Head{};
+    const int64_t N = g_->n_embd;
+    const std::string vpath = vocab_file();
+    const int hw = std::max<int>(1, (int) std::thread::hardware_concurrency());
+    const int n_thr = max_threads > 0 ? std::min<int>(max_threads, hw) : std::min<int>(16, hw);
+    q4_head_thr_ = std::thread([this, head_shards, n_vocab, expected_head_type, expected_row_bytes, N, vpath, n_thr]() {
+        strata::platform::widen_to_home();
+        try {
+            std::vector<uint8_t> raw;
+            if (!read_file(vpath, raw) || raw.size() < 4 || (raw.size() % 4) != 0) return;
+            const int64_t n_dv = (int64_t) (raw.size() / 4);
+            std::vector<int32_t> dvocab((size_t) n_dv);
+            std::memcpy(dvocab.data(), raw.data(), raw.size());
+            for (int64_t i = 0; i < n_dv; ++i) {
+                if (dvocab[(size_t) i] < 0 || dvocab[(size_t) i] >= n_vocab) return;
+            }
+            const strata::GgufModel model(head_shards);
+            size_t at = 0;
+            const strata::TensorInfo* tensor = model.find("output.weight", &at);
+            if (!tensor || (int) tensor->type != expected_head_type || tensor->shape.size() != 2 ||
+                tensor->shape[0] != (uint64_t) N || tensor->shape[1] != (uint64_t) n_vocab ||
+                !model.in_bounds(*tensor, at)) return;
+            const strata::GgufFile& gguf = model.shard(at);
+            const uint64_t need_bytes = (uint64_t) expected_row_bytes * (uint64_t) n_vocab;
+            if (need_bytes > strata::tensor_payload_bytes(*tensor)) return;
+            const auto* raw_w = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
+            const size_t out_row = (size_t) (N / 32) * 18;
+            std::vector<uint8_t> dst((size_t) n_dv * out_row);
+            const int nt = (n_dv >= 128 && n_thr > 1) ? std::min<int>(n_thr, (int) n_dv) : 1;
+            std::atomic<bool> bad_fmt{false};
+            auto worker = [&](int tid) {
+                if (tid > 0) strata::platform::widen_to_home();
+                const int64_t r0 = (n_dv * tid) / nt;
+                const int64_t r1 = (n_dv * (tid + 1)) / nt;
+                std::vector<float> row((size_t) N);
+                for (int64_t r = r0; r < r1; ++r) {
+                    const int32_t tok = dvocab[(size_t) r];
+                    if (!mtp_to_float(expected_head_type, raw_w + (size_t) tok * expected_row_bytes, row.data(), N)) {
+                        bad_fmt.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
+                }
+            };
+            if (nt == 1) {
+                worker(0);
+            } else {
+                std::vector<std::thread> ths;
+                ths.reserve((size_t) (nt - 1));
+                for (int tid = 1; tid < nt; ++tid) ths.emplace_back(worker, tid);
+                worker(0);
+                for (auto& th : ths) th.join();
+            }
+            if (bad_fmt.load(std::memory_order_relaxed)) return;
+            q4_head_prep_.head_type = expected_head_type;
+            q4_head_prep_.in_row = expected_row_bytes;
+            q4_head_prep_.vocab_path = vpath;
+            q4_head_prep_.dvocab = std::move(dvocab);
+            q4_head_prep_.dst = std::move(dst);
+            q4_head_prep_.ok = true;
+        } catch (...) {
+            q4_head_prep_.ok = false;
+        }
+    });
+#else
+    (void) head_shards; (void) n_vocab; (void) expected_head_type; (void) expected_row_bytes; (void) max_threads;
+#endif
+}
+
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared) {
 #if defined(STRATA_GPU_METAL)
@@ -1467,81 +1830,110 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
-        std::vector<uint8_t> raw;
-        if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
-            n_dvocab_ = (int64_t) (raw.size() / 4);
-            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
-            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
+        if (q4_head_thr_.joinable()) q4_head_thr_.join();
+        const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+        const bool use_async_q4 = q4_head_ && q4_head_prep_.ok &&
+                                  q4_head_prep_.head_type == head->type() &&
+                                  q4_head_prep_.in_row == head->row_bytes() &&
+                                  q4_head_prep_.vocab_path == vocab_file() &&
+                                  !q4_head_prep_.dvocab.empty();
+        if (use_async_q4) {
+            n_dvocab_ = (int64_t) q4_head_prep_.dvocab.size();
+            const size_t vocab_bytes = q4_head_prep_.dvocab.size() * sizeof(int32_t);
+            if (cudaMalloc((void**) &dvocab_, vocab_bytes) != cudaSuccess) {
+                q4_head_prep_ = AsyncQ4Head{};
                 err = "mtp: the draft head does not fit";
-                draft_head_hint(n_dvocab_, q4_head_ && g_->n_embd % 32 == 0 ? (g_->n_embd / 32) * 18 : row_bytes);
+                draft_head_hint(n_dvocab_, g_->n_embd % 32 == 0 ? (g_->n_embd / 32) * 18 : row_bytes);
                 return false;
             }
-            cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
-            dvocab_host_.resize((size_t) n_dvocab_);
-            std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
-            if (q4_head_) {
-                dhead_plain_ = false;
-                if (!make_q4_head(err)) {
-                    if (err == "mtp: the draft head does not fit")
-                        draft_head_hint(n_dvocab_, g_->n_embd % 32 == 0 ? (g_->n_embd / 32) * 18 : row_bytes);
-                    return false;
-                }
-                vram_ += (uint64_t) raw.size();
-            } else {
-                const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, false);
-                if (cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
+            cudaMemcpy(dvocab_, q4_head_prep_.dvocab.data(), vocab_bytes, cudaMemcpyHostToDevice);
+            dvocab_host_ = std::move(q4_head_prep_.dvocab);
+            dhead_plain_ = false;
+            const bool up_ok = upload_q4_head_host(q4_head_prep_.dst, head->row_bytes(), /*from_async=*/true, err);
+            q4_head_prep_ = AsyncQ4Head{};
+            if (!up_ok) {
+                if (err == "mtp: the draft head does not fit")
+                    draft_head_hint(n_dvocab_, g_->n_embd % 32 == 0 ? (g_->n_embd / 32) * 18 : row_bytes);
+                return false;
+            }
+            vram_ += (uint64_t) vocab_bytes;
+        } else {
+            q4_head_prep_ = AsyncQ4Head{};
+            std::vector<uint8_t> raw;
+            if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
+                n_dvocab_ = (int64_t) (raw.size() / 4);
+                if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess) {
                     err = "mtp: the draft head does not fit";
-                    draft_head_hint(n_dvocab_, row_bytes);
+                    draft_head_hint(n_dvocab_, q4_head_ && g_->n_embd % 32 == 0 ? (g_->n_embd / 32) * 18 : row_bytes);
                     return false;
                 }
-                const int head_dev = head->device();
-                if (head_dev >= 0 && head_dev != device_) {
-                    // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
-                    // gathered where the head is and the subset copied over once
-                    void* tmp = nullptr;
-                    int32_t* dv = nullptr;
-                    bool ok_x = true;
-                    {
-                        const OnDevice on_head(head_dev);
-                        ok_x = cudaMalloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == cudaSuccess &&
-                               cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
-                               cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
-                        if (ok_x) {
-                            strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
-                                                         (uint8_t*) tmp, nullptr);
-                            ok_x = cudaDeviceSynchronize() == cudaSuccess;
-                        }
+                cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+                dvocab_host_.resize((size_t) n_dvocab_);
+                std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
+                if (q4_head_) {
+                    dhead_plain_ = false;
+                    if (!make_q4_head(err)) {
+                        if (err == "mtp: the draft head does not fit")
+                            draft_head_hint(n_dvocab_, g_->n_embd % 32 == 0 ? (g_->n_embd / 32) * 18 : row_bytes);
+                        return false;
                     }
-                    ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
-                    {
-                        const OnDevice on_head(head_dev);
-                        if (tmp) cudaFree(tmp);
-                        if (dv) cudaFree(dv);
-                    }
-                    if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
+                    vram_ += (uint64_t) raw.size();
                 } else {
-                    strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
+                    const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, false);
+                    if (cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
+                        err = "mtp: the draft head does not fit";
+                        draft_head_hint(n_dvocab_, row_bytes);
+                        return false;
+                    }
+                    const int head_dev = head->device();
+                    if (head_dev >= 0 && head_dev != device_) {
+                        // the main head is on another card (the drafter on the first stage of a layer split, 0.1.44): the rows are
+                        // gathered where the head is and the subset copied over once
+                        void* tmp = nullptr;
+                        int32_t* dv = nullptr;
+                        bool ok_x = true;
+                        {
+                            const OnDevice on_head(head_dev);
+                            ok_x = cudaMalloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == cudaSuccess &&
+                                   cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
+                                   cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                            if (ok_x) {
+                                strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
+                                                             (uint8_t*) tmp, nullptr);
+                                ok_x = cudaDeviceSynchronize() == cudaSuccess;
+                            }
+                        }
+                        ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
+                        {
+                            const OnDevice on_head(head_dev);
+                            if (tmp) cudaFree(tmp);
+                            if (dv) cudaFree(dv);
+                        }
+                        if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
+                    } else {
+                        strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
+                    }
+                    cudaDeviceSynchronize();
+                    vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
+                    std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
+                                 (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                    dhead_type_ = head->type();
+                    dhead_plain_ = true;
                 }
-                cudaDeviceSynchronize();
-                vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
-                std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
-                             (double) (n_dvocab_ * row_bytes) / 1048576.0);
-                dhead_type_ = head->type();
-                dhead_plain_ = true;
-            }
-            if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
-                dhead_plain_ = false;
-                strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
-                                                  "MTP draft head");
-            }
-            // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
-            // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
-            if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34 &&
-                strata::kernels::native_q8_0_sm60_pack_in_place(dhead_, (int) g_->n_embd, (int) n_dvocab_,
-                                                                "MTP draft head"))
-{
-                dhead_plain_ = false;
-                std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
+                if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+                    dhead_plain_ = false;
+                    strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
+                                                      "MTP draft head");
+                }
+                // STRATA_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
+                // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
+                if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34 &&
+                    strata::kernels::native_q8_0_sm60_pack_in_place(dhead_, (int) g_->n_embd, (int) n_dvocab_,
+                                                                    "MTP draft head"))
+                {
+                    dhead_plain_ = false;
+                    std::fprintf(stderr, "strata mtp: the draft head on the Pascal Q8_0 GEMV (STRATA_MTP_Q8_SM60=1)\n");
+                }
             }
         }
     }
