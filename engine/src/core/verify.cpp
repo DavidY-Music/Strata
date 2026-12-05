@@ -536,6 +536,24 @@ bool device_is_sm75() {
 #endif
 }
 
+bool device_is_sm89() {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        per_dev[dev] = (ok && maj == 8 && mnr == 9) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#endif
+}
+
 bool fuse_wait_on() {
 #if defined(STRATA_USE_HIP)
     static const int env = [] {
@@ -2159,7 +2177,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         auto quant_in = [&](const float* x, int n_in) {
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
-            const bool qil = qil_env >= 0 ? qil_env != 0 : device_is_sm75();
+            const bool qil = qil_env >= 0 ? qil_env != 0 : (device_is_sm75() || device_is_sm89());
             if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
                 strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
                 il_ready = true;

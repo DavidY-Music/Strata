@@ -1021,12 +1021,14 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
 #endif
 
 // ---- STRATA_PF_DENSE_I8 (CUDA, opt-in): INT8 Tensor Core dense GEMMs (CUDA_R_8I -> CUDA_R_32I, CUBLAS_COMPUTE_32I) --
-// Per-token activation quantization (FP16 or BF16 -> int8 + sX) and per-row weight quantization (direct Q8_0 / Q6_K /
-// BF16 -> int8 + sW inside scratch_, or dequant_f16 -> int8 when 3*N*K fits in scratch_), followed by in-place
-// int32 -> fp32 rescale directly in Y (zero extra output VRAM).  Opt-in via STRATA_PF_DENSE_I8:
+// Per-token activation quantization (1-pass register-cached FP16/BF16 -> int8 + sX for K <= 6144) and per-row weight
+// quantization (direct 1-pass Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q8_0 / BF16 -> int8 + sW inside scratch_, or
+// dequant_f16 -> int8 fallback when 3*N*K fits in scratch_), followed by in-place int32 -> fp32 rescale directly in Y
+// (zero extra output VRAM).  Opt-in via STRATA_PF_DENSE_I8:
 //   0 (default): off (0 bytes allocated)
-//   1: all eligible shapes (T >= 1024, N >= 256, 2560 <= K <= 6144, K % 16 == 0, N % 16 == 0, ldy % 4 == 0, beta == 0, ldx == 0)
-//   2: high-win shapes (same + N <= 2560: GDN_out, QSA_O, QSA_K/V, indexer_Q, router, shared gate/up; skips huge-K hc_down & huge-N qkv/gate)
+//   1: all eligible shapes (T >= 1024, N >= 256, 2560 <= K <= 6144; or ffn_down_shexp K == 640, N >= 2560, T >= 2048;
+//      K % 16 == 0, N % 16 == 0, ldy % 4 == 0, beta == 0, ldx == 0)
+//   2: high-win shapes (same + N <= 2560: GDN_out, QSA_O, QSA_K/V, indexer_Q, router, shared gate/up/down; skips huge-K hc_down & huge-N qkv/gate/q)
 int dense_i8_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_PF_DENSE_I8");
@@ -1041,13 +1043,64 @@ bool dense_i8_eligible(int mode, int64_t T, int64_t N, int64_t K, int64_t ldy, f
     if (mode == 0) return false;
     if (beta != 0.0f) return false;
     if (ldx != 0 && ldx != K) return false;
-    if (T < 1024 || N < 256 || K < 2560 || K > 6144) return false;
+    const bool shexp_down = (K == 640 && N >= 2560 && T >= 2048);
+    if (!shexp_down && (T < 1024 || N < 256 || K < 2560 || K > 6144)) return false;
     if (T > INT_MAX || N > INT_MAX || K > INT_MAX || ldy > INT_MAX || ldy < N) return false;
     if ((K & 15) != 0 || (N & 15) != 0 || (ldy & 3) != 0) return false;
     if (mode == 2 && N > 2560) return false;
     const int cc = current_cc();
     if (cc > 0 && cc < 75) return false;
     return true;
+}
+
+__constant__ int8_t kI8Iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ float i8_ld_f16(const uint8_t* p) {
+    const uint16_t h = __ldg(reinterpret_cast<const uint16_t*>(p));
+    return __half2float(__ushort_as_half(h));
+}
+
+__device__ __forceinline__ int8_t i8_quant1(float val, float inv) {
+    return static_cast<int8_t>(max(-127, min(127, __float2int_rn(val * inv))));
+}
+
+// Verified against engine/src/kernels/cuda/dequant_bf16.cu:40-43 (scale_min_k4).
+__device__ __forceinline__ void i8_scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
+    if (j < 4) {
+        d = __ldg(q + j) & 63;
+        m = __ldg(q + j + 4) & 63;
+    } else {
+        const uint8_t b = __ldg(q + j + 4);
+        d = (b & 0xF) | ((__ldg(q + j - 4) >> 6) << 4);
+        m = (b >> 4) | ((__ldg(q + j) >> 6) << 4);
+    }
+}
+
+template <int NWARPS>
+__device__ __forceinline__ float i8_reduce_row_inv(float mx, float* sm, float* out_scale, int64_t row) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+
+    const int lane = (int) (threadIdx.x & 31u);
+    const int warp = (int) (threadIdx.x >> 5);
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+
+    if (warp == 0) {
+        float v = (lane < NWARPS) ? sm[lane] : 0.0f;
+#pragma unroll
+        for (int off = NWARPS >> 1; off > 0; off >>= 1)
+            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+        if (lane == 0) {
+            out_scale[row] = v * (1.0f / 127.0f);
+            sm[0] = (v > 0.0f) ? (127.0f / v) : 0.0f;
+        }
+    }
+    __syncthreads();
+    return sm[0];
 }
 
 __device__ __forceinline__ uint32_t i8_pack4(float f0, float f1, float f2, float f3, float inv) {
@@ -1075,9 +1128,11 @@ __device__ __forceinline__ void i8_unpack_16x2(uint32_t u, float& f0, float& f1)
     }
 }
 
-// Per-row FP16/BF16 -> INT8 quantization: 1 block of 256 threads per row (vectorized uint4 loads, uint2 stores).
-template <bool IS_BF16>
-__global__ void __launch_bounds__(256)
+// Per-row FP16/BF16 -> INT8 quantization: 1 block per row (vectorized uint4 loads, uint2 stores).
+// MAX_ITERS > 0 caches raw uint4s in registers for 1-pass VRAM read (covers all K <= 6144); MAX_ITERS == 0 is the
+// general 2-pass fallback.
+template <bool IS_BF16, int MAX_ITERS, int BLOCK_THREADS>
+__global__ void __launch_bounds__(BLOCK_THREADS)
 quant_16_to_i8_kernel(const uint16_t* __restrict__ in, int8_t* __restrict__ out, float* __restrict__ out_scale,
                       int64_t R, int64_t K) {
     const int64_t r = (int64_t) blockIdx.x;
@@ -1085,54 +1140,88 @@ quant_16_to_i8_kernel(const uint16_t* __restrict__ in, int8_t* __restrict__ out,
     const uint4* row_in = reinterpret_cast<const uint4*>(in + (size_t) r * (size_t) K);
     uint2* row_out = reinterpret_cast<uint2*>(out + (size_t) r * (size_t) K);
     const int64_t nvec = K >> 3;   // K % 16 == 0
+    constexpr int NWARPS = BLOCK_THREADS >> 5;
+    __shared__ float sm[NWARPS];
 
     float mx = 0.0f;
-    for (int64_t v = (int64_t) threadIdx.x; v < nvec; v += 256) {
-        const uint4 raw = __ldg(row_in + v);
-        float f0, f1, f2, f3, f4, f5, f6, f7;
-        i8_unpack_16x2<IS_BF16>(raw.x, f0, f1);
-        i8_unpack_16x2<IS_BF16>(raw.y, f2, f3);
-        i8_unpack_16x2<IS_BF16>(raw.z, f4, f5);
-        i8_unpack_16x2<IS_BF16>(raw.w, f6, f7);
-        const float m0 = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
-        const float m1 = fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7)));
-        mx = fmaxf(mx, fmaxf(m0, m1));
-    }
-
+    if constexpr (MAX_ITERS > 0) {
+        uint4 raw_buf[MAX_ITERS];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
-
-    __shared__ float sm[8];
-    const int lane = (int) (threadIdx.x & 31u);
-    const int warp = (int) (threadIdx.x >> 5);
-    if (lane == 0) sm[warp] = mx;
-    __syncthreads();
-
-    if (warp == 0) {
-        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int it = 0; it < MAX_ITERS; ++it) {
+            const int64_t v = (int64_t) threadIdx.x + (int64_t) it * BLOCK_THREADS;
+            if (v < nvec) {
+                const uint4 raw = __ldg(row_in + v);
+                raw_buf[it] = raw;
+                float f0, f1, f2, f3, f4, f5, f6, f7;
+                i8_unpack_16x2<IS_BF16>(raw.x, f0, f1);
+                i8_unpack_16x2<IS_BF16>(raw.y, f2, f3);
+                i8_unpack_16x2<IS_BF16>(raw.z, f4, f5);
+                i8_unpack_16x2<IS_BF16>(raw.w, f6, f7);
+                const float m0 = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+                const float m1 = fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7)));
+                mx = fmaxf(mx, fmaxf(m0, m1));
+            }
+        }
+        const float inv = i8_reduce_row_inv<NWARPS>(mx, sm, out_scale, r);
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1)
-            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
-        if (lane == 0) {
-            out_scale[r] = v * (1.0f / 127.0f);
-            sm[0] = (v > 0.0f) ? (127.0f / v) : 0.0f;
+        for (int it = 0; it < MAX_ITERS; ++it) {
+            const int64_t v = (int64_t) threadIdx.x + (int64_t) it * BLOCK_THREADS;
+            if (v < nvec) {
+                const uint4 raw = raw_buf[it];
+                float f0, f1, f2, f3, f4, f5, f6, f7;
+                i8_unpack_16x2<IS_BF16>(raw.x, f0, f1);
+                i8_unpack_16x2<IS_BF16>(raw.y, f2, f3);
+                i8_unpack_16x2<IS_BF16>(raw.z, f4, f5);
+                i8_unpack_16x2<IS_BF16>(raw.w, f6, f7);
+                uint2 dst;
+                dst.x = i8_pack4(f0, f1, f2, f3, inv);
+                dst.y = i8_pack4(f4, f5, f6, f7, inv);
+                row_out[v] = dst;
+            }
+        }
+    } else {
+        for (int64_t v = (int64_t) threadIdx.x; v < nvec; v += BLOCK_THREADS) {
+            const uint4 raw = __ldg(row_in + v);
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            i8_unpack_16x2<IS_BF16>(raw.x, f0, f1);
+            i8_unpack_16x2<IS_BF16>(raw.y, f2, f3);
+            i8_unpack_16x2<IS_BF16>(raw.z, f4, f5);
+            i8_unpack_16x2<IS_BF16>(raw.w, f6, f7);
+            const float m0 = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+            const float m1 = fmaxf(fmaxf(fabsf(f4), fabsf(f5)), fmaxf(fabsf(f6), fabsf(f7)));
+            mx = fmaxf(mx, fmaxf(m0, m1));
+        }
+
+        const float inv = i8_reduce_row_inv<NWARPS>(mx, sm, out_scale, r);
+
+        for (int64_t v = (int64_t) threadIdx.x; v < nvec; v += BLOCK_THREADS) {
+            const uint4 raw = __ldg(row_in + v);
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            i8_unpack_16x2<IS_BF16>(raw.x, f0, f1);
+            i8_unpack_16x2<IS_BF16>(raw.y, f2, f3);
+            i8_unpack_16x2<IS_BF16>(raw.z, f4, f5);
+            i8_unpack_16x2<IS_BF16>(raw.w, f6, f7);
+            uint2 dst;
+            dst.x = i8_pack4(f0, f1, f2, f3, inv);
+            dst.y = i8_pack4(f4, f5, f6, f7, inv);
+            row_out[v] = dst;
         }
     }
-    __syncthreads();
-    const float inv = sm[0];
+}
 
-    for (int64_t v = (int64_t) threadIdx.x; v < nvec; v += 256) {
-        const uint4 raw = __ldg(row_in + v);
-        float f0, f1, f2, f3, f4, f5, f6, f7;
-        i8_unpack_16x2<IS_BF16>(raw.x, f0, f1);
-        i8_unpack_16x2<IS_BF16>(raw.y, f2, f3);
-        i8_unpack_16x2<IS_BF16>(raw.z, f4, f5);
-        i8_unpack_16x2<IS_BF16>(raw.w, f6, f7);
-        uint2 dst;
-        dst.x = i8_pack4(f0, f1, f2, f3, inv);
-        dst.y = i8_pack4(f4, f5, f6, f7, inv);
-        row_out[v] = dst;
+template <bool IS_BF16>
+void launch_quant_16_to_i8(const uint16_t* in, int8_t* out, float* out_scale, int64_t R, int64_t K, cudaStream_t st) {
+    const int64_t nvec = K >> 3;
+    if (nvec <= 128) {
+        quant_16_to_i8_kernel<IS_BF16, 1, 128><<<(unsigned) R, 128, 0, st>>>(in, out, out_scale, R, K);
+    } else if (nvec <= 256) {
+        quant_16_to_i8_kernel<IS_BF16, 1, 256><<<(unsigned) R, 256, 0, st>>>(in, out, out_scale, R, K);
+    } else if (nvec <= 512) {
+        quant_16_to_i8_kernel<IS_BF16, 2, 256><<<(unsigned) R, 256, 0, st>>>(in, out, out_scale, R, K);
+    } else if (nvec <= 768) {
+        quant_16_to_i8_kernel<IS_BF16, 3, 256><<<(unsigned) R, 256, 0, st>>>(in, out, out_scale, R, K);
+    } else {
+        quant_16_to_i8_kernel<IS_BF16, 0, 256><<<(unsigned) R, 256, 0, st>>>(in, out, out_scale, R, K);
     }
 }
 
@@ -1191,75 +1280,211 @@ dequant_q8_0_to_i8_kernel(const uint8_t* __restrict__ w, int8_t* __restrict__ ou
     }
 }
 
-// Direct Q6_K (210 B per 256 weights) -> per-row INT8 + sW without FP16 intermediate.
+// Decode element (gi * 32 + lane) of a 256-weight K-quant superblock.
+// Arithmetic verified against engine/src/kernels/cuda/dequant_bf16.cu (group32).
+template <int TYPE>
+__device__ __forceinline__ float decode_kquant_sb(const uint8_t* blk, int gi, int lane, int iq4_lut) {
+    (void) iq4_lut;
+    if constexpr (TYPE == 12) {
+        // Q4_K (144 B): d (2), dmin (2), scales[12] (4..15), qs[128] (16..143); dequant_bf16.cu:119-128.
+        const int j64 = gi >> 1;
+        const int hi = gi & 1;
+        const float d = i8_ld_f16(blk);
+        const float dmin = i8_ld_f16(blk + 2);
+        int sc, m;
+        i8_scale_min_k4(gi, blk + 4, sc, m);
+        const uint8_t qb = __ldg(blk + 16 + 32 * j64 + lane);
+        const int q4 = hi ? (qb >> 4) : (qb & 0xF);
+        return (d * static_cast<float>(sc)) * static_cast<float>(q4) - (dmin * static_cast<float>(m));
+    } else if constexpr (TYPE == 13) {
+        // Q5_K (176 B): d (2), dmin (2), scales[12] (4..15), qh[32] (16..47), qs[128] (48..175); dequant_bf16.cu:128-141.
+        const int j64 = gi >> 1;
+        const int hi = gi & 1;
+        const float d = i8_ld_f16(blk);
+        const float dmin = i8_ld_f16(blk + 2);
+        int sc, m;
+        i8_scale_min_k4(gi, blk + 4, sc, m);
+        const uint8_t ql_b = __ldg(blk + 48 + 32 * j64 + lane);
+        const uint8_t qh_b = __ldg(blk + 16 + lane);
+        const uint8_t u = static_cast<uint8_t>(1u << gi);
+        const int nib = hi ? (ql_b >> 4) : (ql_b & 0xF);
+        const int q5 = nib + ((qh_b & u) ? 16 : 0);
+        return (d * static_cast<float>(sc)) * static_cast<float>(q5) - (dmin * static_cast<float>(m));
+    } else if constexpr (TYPE == 14) {
+        // Q6_K (210 B): ql[128] (0..127), qh[64] (128..191), scales[16] (192..207), d (208..209); dequant_bf16.cu:142-157.
+        const int nh = gi >> 2;
+        const int q = gi & 3;
+        const float d_sup = i8_ld_f16(blk + 208);
+        const uint8_t ql_b = __ldg(blk + 64 * nh + 32 * (q & 1) + lane);
+        const uint8_t qh_b = __ldg(blk + 128 + 32 * nh + lane);
+        const int low4 = (q < 2) ? (ql_b & 0xFu) : (ql_b >> 4);
+        const int hi2 = (qh_b >> (2 * q)) & 3;
+        const int q6 = (low4 | (hi2 << 4)) - 32;
+        const int8_t sc = static_cast<int8_t>(__ldg(blk + 192 + 8 * nh + 2 * q + (lane >> 4)));
+        return d_sup * static_cast<float>(sc) * static_cast<float>(q6);
+    } else {
+        // IQ4_XS (136 B): d (2), scales_h (2..3), scales_l[4] (4..7), qs[128] (8..135); dequant_bf16.cu:38, 158-170.
+        const int hi = lane >> 4;
+        const float d = i8_ld_f16(blk);
+        const uint16_t scales_h = __ldg(reinterpret_cast<const uint16_t*>(blk + 2));
+        const int ls = ((__ldg(blk + 4 + (gi >> 1)) >> (4 * (gi & 1))) & 0xF) |
+                       (((scales_h >> (2 * gi)) & 3) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        const uint8_t qb = __ldg(blk + 8 + 16 * gi + (lane & 15));
+        const int idx = hi ? (qb >> 4) : (qb & 0xF);
+        const int qv = __shfl_sync(0xffffffffu, iq4_lut, idx);
+        return dl * static_cast<float>(qv);
+    }
+}
+
+// Direct 1-pass (MAX_SB > 0, register-cached for K <= 6144) or 2-pass (MAX_SB == 0) 256-weight superblock -> per-row
+// INT8 + sW kernel for Q4_K (12), Q5_K (13), Q6_K (14), and IQ4_XS (23).
+template <int TYPE, int MAX_SB>
 __global__ void __launch_bounds__(256)
-dequant_q6_k_to_i8_kernel(const uint8_t* __restrict__ w, int8_t* __restrict__ out, float* __restrict__ out_scale,
-                          int64_t N, int64_t K) {
+dequant_kquant_to_i8_kernel(const uint8_t* __restrict__ w, int8_t* __restrict__ out, float* __restrict__ out_scale,
+                            int64_t N, int64_t K) {
     const int64_t n = (int64_t) blockIdx.x;
     if (n >= N) return;
-    const int64_t nsb = K >> 8;   // K / 256 superblocks per row
-    const uint8_t* row_ptr = w + (size_t) n * (size_t) nsb * 210u;
+    const int nsb = (int) (K >> 8);   // K / 256 superblocks per row
+    constexpr size_t SB_BYTES = (TYPE == 12) ? 144u : (TYPE == 13) ? 176u : (TYPE == 14) ? 210u : 136u;
+    const uint8_t* row_ptr = w + (size_t) n * (size_t) nsb * SB_BYTES;
     int8_t* out_row = out + (size_t) n * (size_t) K;
 
     const int tid = (int) threadIdx.x;
-    const int ib = tid >> 5;      // 0..7 sub-block of 32
+    const int gi = tid >> 5;      // 0..7 sub-block of 32
     const int lane = tid & 31;
-    const int nh = ib >> 2;       // 0..1 (128-val half)
-    const int q = ib & 3;         // 0..3 (32-val group inside half)
-    const int ql_off = 64 * nh + 32 * (q & 1) + lane;
-    const int qh_off = 128 + 32 * nh + lane;
-    const int sc_off = 192 + 8 * nh + 2 * q + (lane >> 4);
-    const int qh_shift = 2 * q;
-
-    float mx = 0.0f;
-    for (int64_t sb = 0; sb < nsb; ++sb) {
-        const uint8_t* blk = row_ptr + (size_t) sb * 210u;
-        const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk + 208));
-        const float d_sup = __half2float(__ushort_as_half(dh));
-        const uint8_t ql_b = __ldg(blk + ql_off);
-        const uint8_t qh_b = __ldg(blk + qh_off);
-        const int low4 = (q < 2) ? (ql_b & 0xFu) : (ql_b >> 4);
-        const int hi2 = (qh_b >> qh_shift) & 3;
-        const int q6 = (low4 | (hi2 << 4)) - 32;
-        const int8_t sc = static_cast<int8_t>(__ldg(blk + sc_off));
-        const float val = d_sup * static_cast<float>(sc) * static_cast<float>(q6);
-        mx = fmaxf(mx, fabsf(val));
+    int iq4_lut = 0;
+    if constexpr (TYPE == 23) {
+        iq4_lut = (lane < 16) ? static_cast<int>(kI8Iq4nl[lane]) : 0;
     }
-
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
 
     __shared__ float sm[8];
-    if (lane == 0) sm[ib] = mx;
-    __syncthreads();
+    float mx = 0.0f;
 
-    if (ib == 0) {
-        float v = (lane < 8) ? sm[lane] : 0.0f;
+    if constexpr (MAX_SB > 0) {
+        float vals[MAX_SB];
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1)
-            v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
-        if (lane == 0) {
-            out_scale[n] = v * (1.0f / 127.0f);
-            sm[0] = (v > 0.0f) ? (127.0f / v) : 0.0f;
+        for (int sb = 0; sb < MAX_SB; ++sb) {
+            if (sb < nsb) {
+                const float val = decode_kquant_sb<TYPE>(row_ptr + (size_t) sb * SB_BYTES, gi, lane, iq4_lut);
+                vals[sb] = val;
+                mx = fmaxf(mx, fabsf(val));
+            }
+        }
+        const float inv = i8_reduce_row_inv<8>(mx, sm, out_scale, n);
+#pragma unroll
+        for (int sb = 0; sb < MAX_SB; ++sb) {
+            if (sb < nsb) {
+                out_row[(size_t) sb * 256u + (size_t) tid] = i8_quant1(vals[sb], inv);
+            }
+        }
+    } else {
+        for (int sb = 0; sb < nsb; ++sb) {
+            const float val = decode_kquant_sb<TYPE>(row_ptr + (size_t) sb * SB_BYTES, gi, lane, iq4_lut);
+            mx = fmaxf(mx, fabsf(val));
+        }
+        const float inv = i8_reduce_row_inv<8>(mx, sm, out_scale, n);
+        for (int sb = 0; sb < nsb; ++sb) {
+            const float val = decode_kquant_sb<TYPE>(row_ptr + (size_t) sb * SB_BYTES, gi, lane, iq4_lut);
+            out_row[(size_t) sb * 256u + (size_t) tid] = i8_quant1(val, inv);
         }
     }
-    __syncthreads();
-    const float inv = sm[0];
+}
 
-    for (int64_t sb = 0; sb < nsb; ++sb) {
-        const uint8_t* blk = row_ptr + (size_t) sb * 210u;
-        const uint16_t dh = __ldg(reinterpret_cast<const uint16_t*>(blk + 208));
-        const float d_sup = __half2float(__ushort_as_half(dh));
-        const uint8_t ql_b = __ldg(blk + ql_off);
-        const uint8_t qh_b = __ldg(blk + qh_off);
-        const int low4 = (q < 2) ? (ql_b & 0xFu) : (ql_b >> 4);
-        const int hi2 = (qh_b >> qh_shift) & 3;
-        const int q6 = (low4 | (hi2 << 4)) - 32;
-        const int8_t sc = static_cast<int8_t>(__ldg(blk + sc_off));
-        const float val = d_sup * static_cast<float>(sc) * static_cast<float>(q6);
-        const int qi = max(-127, min(127, __float2int_rn(val * inv)));
-        out_row[(size_t) sb * 256u + (size_t) tid] = static_cast<int8_t>(qi);
+template <int TYPE>
+void launch_dequant_kquant_to_i8(const uint8_t* w, int8_t* out, float* out_scale, int64_t N, int64_t K,
+                                 cudaStream_t st) {
+    const int64_t nsb = K >> 8;
+    if (nsb <= 10) {
+        dequant_kquant_to_i8_kernel<TYPE, 10><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
+    } else if (nsb <= 16) {
+        dequant_kquant_to_i8_kernel<TYPE, 16><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
+    } else if (nsb <= 24) {
+        dequant_kquant_to_i8_kernel<TYPE, 24><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
+    } else {
+        dequant_kquant_to_i8_kernel<TYPE, 0><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
+    }
+}
+
+// Direct 1-pass (MAX_ITERS > 0) or 2-pass (MAX_ITERS == 0) IQ4_NL (18 B per 32 weights) -> per-row INT8 + sW.
+// Verified against engine/src/kernels/cuda/dequant_bf16.cu:38, 90-96.
+template <int MAX_ITERS>
+__global__ void __launch_bounds__(256)
+dequant_iq4_nl_to_i8_kernel(const uint8_t* __restrict__ w, int8_t* __restrict__ out, float* __restrict__ out_scale,
+                            int64_t N, int64_t K) {
+    const int64_t n = (int64_t) blockIdx.x;
+    if (n >= N) return;
+    const int nb = (int) (K >> 5);   // K / 32 blocks per row
+    const uint8_t* row_ptr = w + (size_t) n * (size_t) nb * 18u;
+    int8_t* out_row = out + (size_t) n * (size_t) K;
+
+    const int lane = (int) (threadIdx.x & 31u);
+    const int warp = (int) (threadIdx.x >> 5);
+    const int hi = lane >> 4;
+    const int qs_off = 2 + (lane & 15);
+    const int iq4_lut = (lane < 16) ? static_cast<int>(kI8Iq4nl[lane]) : 0;
+
+    __shared__ float sm[8];
+    float mx = 0.0f;
+
+    if constexpr (MAX_ITERS > 0) {
+        float vals[MAX_ITERS];
+#pragma unroll
+        for (int it = 0; it < MAX_ITERS; ++it) {
+            const int b = warp + it * 8;
+            if (b < nb) {
+                const uint8_t* blk = row_ptr + (size_t) b * 18u;
+                const float d = i8_ld_f16(blk);
+                const uint8_t qb = __ldg(blk + qs_off);
+                const int idx = hi ? (qb >> 4) : (qb & 0xF);
+                const int qv = __shfl_sync(0xffffffffu, iq4_lut, idx);
+                const float val = d * static_cast<float>(qv);
+                vals[it] = val;
+                mx = fmaxf(mx, fabsf(val));
+            }
+        }
+        const float inv = i8_reduce_row_inv<8>(mx, sm, out_scale, n);
+#pragma unroll
+        for (int it = 0; it < MAX_ITERS; ++it) {
+            const int b = warp + it * 8;
+            if (b < nb) {
+                out_row[(size_t) b * 32u + (size_t) lane] = i8_quant1(vals[it], inv);
+            }
+        }
+    } else {
+        for (int b = warp; b < nb; b += 8) {
+            const uint8_t* blk = row_ptr + (size_t) b * 18u;
+            const float d = i8_ld_f16(blk);
+            const uint8_t qb = __ldg(blk + qs_off);
+            const int idx = hi ? (qb >> 4) : (qb & 0xF);
+            const int qv = __shfl_sync(0xffffffffu, iq4_lut, idx);
+            const float val = d * static_cast<float>(qv);
+            mx = fmaxf(mx, fabsf(val));
+        }
+        const float inv = i8_reduce_row_inv<8>(mx, sm, out_scale, n);
+        for (int b = warp; b < nb; b += 8) {
+            const uint8_t* blk = row_ptr + (size_t) b * 18u;
+            const float d = i8_ld_f16(blk);
+            const uint8_t qb = __ldg(blk + qs_off);
+            const int idx = hi ? (qb >> 4) : (qb & 0xF);
+            const int qv = __shfl_sync(0xffffffffu, iq4_lut, idx);
+            const float val = d * static_cast<float>(qv);
+            out_row[(size_t) b * 32u + (size_t) lane] = i8_quant1(val, inv);
+        }
+    }
+}
+
+void launch_dequant_iq4_nl_to_i8(const uint8_t* w, int8_t* out, float* out_scale, int64_t N, int64_t K,
+                                 cudaStream_t st) {
+    const int64_t nb = K >> 5;
+    if (nb <= 24) {
+        dequant_iq4_nl_to_i8_kernel<3><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
+    } else if (nb <= 80) {
+        dequant_iq4_nl_to_i8_kernel<10><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
+    } else if (nb <= 192) {
+        dequant_iq4_nl_to_i8_kernel<24><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
+    } else {
+        dequant_iq4_nl_to_i8_kernel<0><<<(unsigned) N, 256, 0, st>>>(w, out, out_scale, N, K);
     }
 }
 
@@ -1303,9 +1528,9 @@ bool Gemm::ensure_i8_bufs(int64_t need_sw) {
         size_t x_bytes = 48u << 20;   // 48 MiB reusable activation slice buffer (fits full 16K x 2560 = 40 MiB in 1 slice!)
         size_t fb = 0, tb = 0;
         if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
-            if (fb < x_bytes + (64u << 20)) x_bytes = 32u << 20;
-            if (fb < x_bytes + (64u << 20)) x_bytes = 16u << 20;
-            if (fb < x_bytes + (32u << 20)) {
+            if (fb < x_bytes + (32u << 20)) x_bytes = 32u << 20;
+            if (fb < x_bytes + (32u << 20)) x_bytes = 16u << 20;
+            if (fb < x_bytes + (24u << 20)) {
                 i8_failed_ = true;
                 return false;
             }
@@ -1363,18 +1588,18 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
     if ((reinterpret_cast<uintptr_t>(X) & 15u) != 0u || (reinterpret_cast<uintptr_t>(Y) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(scratch_) & 15u) != 0u)
         return 0;
-    if (ggml_type == -1) {
-        if ((reinterpret_cast<uintptr_t>(W_src) & 15u) != 0u) return 0;
-    } else if (ggml_type == 8) {
-        if ((K & 31) != 0 || (reinterpret_cast<uintptr_t>(W_src) & 1u) != 0u) return 0;
-    } else if (ggml_type == 14) {
-        if ((K & 255) != 0 || (reinterpret_cast<uintptr_t>(W_src) & 1u) != 0u) return 0;
-    }
+    const bool w_al16 = (reinterpret_cast<uintptr_t>(W_src) & 15u) == 0u;
+    const bool w_al2 = (reinterpret_cast<uintptr_t>(W_src) & 1u) == 0u;
+    if (ggml_type == -1 && !w_al16) return 0;
 
     const int64_t w_bytes = N * K;
     const int64_t scratch_bytes = scratch_elems_ * 2;
     if (w_bytes > scratch_bytes) return 0;
-    const bool direct_w = (ggml_type == -1 || ggml_type == 8 || ggml_type == 14);
+    const bool is_b32 = (ggml_type == 8 || ggml_type == 20);
+    const bool is_kquant = (ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 23);
+    const bool direct_w = (ggml_type == -1 && w_al16) ||
+                          (is_b32 && (K & 31) == 0 && w_al2) ||
+                          (is_kquant && (K & 255) == 0 && w_al2);
     const size_t f16_off_bytes = ((size_t) w_bytes + 31u) & ~(size_t) 31u;
     if (!direct_w && (int64_t) (f16_off_bytes + (size_t) w_bytes * 2u) > scratch_bytes) return 0;
 
@@ -1392,16 +1617,26 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
 
     int8_t* const w_q = reinterpret_cast<int8_t*>(scratch_);
     float* const sw = i8_sw_;
-    if (ggml_type == -1) {
-        quant_16_to_i8_kernel<true><<<(unsigned) N, 256, 0, st_cuda>>>(static_cast<const uint16_t*>(W_src), w_q, sw, N, K);
-    } else if (ggml_type == 8) {
-        dequant_q8_0_to_i8_kernel<<<(unsigned) N, 256, 0, st_cuda>>>(static_cast<const uint8_t*>(W_src), w_q, sw, N, K);
-    } else if (ggml_type == 14) {
-        dequant_q6_k_to_i8_kernel<<<(unsigned) N, 256, 0, st_cuda>>>(static_cast<const uint8_t*>(W_src), w_q, sw, N, K);
+    if (direct_w) {
+        if (ggml_type == -1) {
+            launch_quant_16_to_i8<true>(static_cast<const uint16_t*>(W_src), w_q, sw, N, K, st_cuda);
+        } else if (ggml_type == 8) {
+            dequant_q8_0_to_i8_kernel<<<(unsigned) N, 256, 0, st_cuda>>>(static_cast<const uint8_t*>(W_src), w_q, sw, N, K);
+        } else if (ggml_type == 12) {
+            launch_dequant_kquant_to_i8<12>(static_cast<const uint8_t*>(W_src), w_q, sw, N, K, st_cuda);
+        } else if (ggml_type == 13) {
+            launch_dequant_kquant_to_i8<13>(static_cast<const uint8_t*>(W_src), w_q, sw, N, K, st_cuda);
+        } else if (ggml_type == 14) {
+            launch_dequant_kquant_to_i8<14>(static_cast<const uint8_t*>(W_src), w_q, sw, N, K, st_cuda);
+        } else if (ggml_type == 20) {
+            launch_dequant_iq4_nl_to_i8(static_cast<const uint8_t*>(W_src), w_q, sw, N, K, st_cuda);
+        } else if (ggml_type == 23) {
+            launch_dequant_kquant_to_i8<23>(static_cast<const uint8_t*>(W_src), w_q, sw, N, K, st_cuda);
+        }
     } else {
         uint16_t* const w_f16 = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(scratch_) + f16_off_bytes);
         strata::kernels::dequant_f16(ggml_type, W_src, 0, N, K, w_f16, stream_);
-        quant_16_to_i8_kernel<false><<<(unsigned) N, 256, 0, st_cuda>>>(w_f16, w_q, sw, N, K);
+        launch_quant_16_to_i8<false>(w_f16, w_q, sw, N, K, st_cuda);
     }
 
     const bool single_slice = (T <= max_t);
@@ -1429,9 +1664,9 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
         if (!x_hit) {
             const uint16_t* const x_src = X + t0 * K;
             if (x_bf16) {
-                quant_16_to_i8_kernel<true><<<(unsigned) n_rows, 256, 0, st_cuda>>>(x_src, i8_x_, i8_sx_, n_rows, K);
+                launch_quant_16_to_i8<true>(x_src, i8_x_, i8_sx_, n_rows, K, st_cuda);
             } else {
-                quant_16_to_i8_kernel<false><<<(unsigned) n_rows, 256, 0, st_cuda>>>(x_src, i8_x_, i8_sx_, n_rows, K);
+                launch_quant_16_to_i8<false>(x_src, i8_x_, i8_sx_, n_rows, K, st_cuda);
             }
         }
         const cublasStatus_t cst = cublasGemmEx(
