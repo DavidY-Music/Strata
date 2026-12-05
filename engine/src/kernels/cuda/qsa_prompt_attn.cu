@@ -1137,11 +1137,21 @@ __device__ __forceinline__ void split3(float x, int& h, int& l, int& m) {
     l = r >> 8;                    // -128 .. 127
     m = r & 255;                   // 0 .. 255
 }
+// x (|x| <= 127) as X = rint(x * 256) = h * 256 + l exactly: h in [-127, 127], l in [-128, 127] (both signed int8,
+// ~1.5e-5 relative precision). Clamped safely so rounding cannot overflow int8_t.
+__device__ __forceinline__ void split2(float x, int& h, int& l) {
+    const int X = max(-32640, min(32639, __float2int_rn(x * 256.0f)));
+    h = (X + 128) >> 8;            // -127 .. 127
+    l = X - (h << 8);              // -128 .. 127
+}
 __device__ __forceinline__ uint32_t pack4(int a, int b, int c, int d) {
     return (uint32_t) (a & 0xff) | ((uint32_t) (b & 0xff) << 8) | ((uint32_t) (c & 0xff) << 16) | ((uint32_t) (d & 0xff) << 24);
 }
 __device__ __forceinline__ float join3(int h, int l, int m) {   // the parts' exact int32 sums -> h + (l*256 + m)/65536
     return (float) h + (float) ((l << 8) + m) * (1.0f / 65536.0f);
+}
+__device__ __forceinline__ float join2(int h, int l) {   // the two parts' exact int32 sums -> h + l / 256
+    return (float) h + (float) l * (1.0f / 256.0f);
 }
 // four words of four bytes each (word i = cell i) -> four words of the same byte position across the cells
 __device__ __forceinline__ void tr4x4(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t* o) {
@@ -1178,7 +1188,7 @@ inline int page_shift_of(int page_size) {
     return sh;
 }
 
-template <bool GATED = false>
+template <bool GATED = false, int QPARTS = 3, int PPARTS = 3>
 #if !defined(__HIPCC__)
 __global__ void __launch_bounds__(THREADS, 4) prompt_attn_i8v3_kernel(const float* __restrict__ q, QsaAttnPools p,
 #else
@@ -1191,6 +1201,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                                                                       const float* __restrict__ qf = nullptr,
                                                                       uint16_t* __restrict__ o16 = nullptr,
                                                                       int64_t ld16 = 0) {
+    static_assert((QPARTS == 2 || QPARTS == 3) && (PPARTS == 1 || PPARTS == 2 || PPARTS == 3),
+                  "prompt_attn_i8v3_kernel: QPARTS in {2,3}, PPARTS in {1,2,3}");
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem3& S = *reinterpret_cast<Smem3*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -1207,8 +1219,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
 
     // q: rows gid / gid + 8 (heads; 12..15 are pad), this warp's 64 dims as the A fragments of two k-steps of 32,
-    // three 8-bit parts with a scale per (row, 64-dim group)
-    uint32_t qa[3][2][4];
+    // QPARTS (2 or 3) 8-bit parts with a scale per (row, 64-dim group)
+    uint32_t qa[QPARTS][2][4];
     float qinv[2];
     {
         float x[2][2][2][4];   // [row half][k-step][k half][4 dims]
@@ -1239,12 +1251,20 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
 #pragma unroll
             for (int r = 0; r < 4; ++r) {   // a0: row gid, k 0..15 half; a1: row gid + 8; a2: row gid, k 16..31; a3
                 const int rh = r & 1, kh = r >> 1;
-                int hh[4], ll[4], mm[4];
+                if constexpr (QPARTS == 3) {
+                    int hh[4], ll[4], mm[4];
 #pragma unroll
-                for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
-                qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    for (int e = 0; e < 4; ++e) split3(x[rh][ks][kh][e] * up[rh], hh[e], ll[e], mm[e]);
+                    qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                } else {
+                    int hh[4], ll[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) split2(x[rh][ks][kh][e] * up[rh], hh[e], ll[e]);
+                    qa[0][ks][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                    qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                }
             }
     }
 
@@ -1297,7 +1317,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
         // q.k over this warp's 64 dims: n-tile nt holds cells nt * 8 .. + 7 (column n = cell nt * 8 + n)
 #pragma unroll
         for (int nt = 0; nt < CH2 / 8; ++nt) {
-            int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+            int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
+            int cm[4] = {0, 0, 0, 0};
             const int cell = nt * 8 + gid;
 #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
@@ -1306,15 +1327,19 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 b[1] = *reinterpret_cast<const uint32_t*>(K + swz(cell, ks * 32 + 16 + tig * 4));
                 imma16832(ch, qa[0][ks], b);
                 imma16832(cl, qa[1][ks], b);
-                imma16832_us(cm, qa[2][ks], b);
+                if constexpr (QPARTS == 3) imma16832_us(cm, qa[2][ks], b);
             }
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
-            S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
-            S.part[warp][gid][c + 1] = join3(ch[1], cl[1], cm[1]) * qinv[0] * s1;
+            auto qk_join = [&](int k) -> float {
+                if constexpr (QPARTS == 3) return join3(ch[k], cl[k], cm[k]);
+                else return join2(ch[k], cl[k]);
+            };
+            S.part[warp][gid][c] = qk_join(0) * qinv[0] * s0;
+            S.part[warp][gid][c + 1] = qk_join(1) * qinv[0] * s1;
             if (gid + 8 < G) {
-                S.part[warp][gid + 8][c] = join3(ch[2], cl[2], cm[2]) * qinv[1] * s0;
-                S.part[warp][gid + 8][c + 1] = join3(ch[3], cl[3], cm[3]) * qinv[1] * s1;
+                S.part[warp][gid + 8][c] = qk_join(2) * qinv[1] * s0;
+                S.part[warp][gid + 8][c + 1] = qk_join(3) * qinv[1] * s1;
             }
         }
         __syncwarp();   // every lane has read K(ci) and its scales
@@ -1356,13 +1381,12 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
         __syncthreads();
         cp_async_wait1();   // V(ci) is in (pending: K(ci + 1))
         __syncwarp();
-        // p.v over this warp's 64 dims: A = p * v_scale (rows gid / gid + 8, k = the chunk's 32 cells) in three parts
-        // scaled per row; B = V (k = cells, n-tile j column n = dim n * 8 + j)
+        // p.v over this warp's 64 dims: A = p * v_scale (rows gid / gid + 8, k = the chunk's 32 cells) in PPARTS
+        // parts scaled per row; B = V (k = cells, n-tile j column n = dim n * 8 + j)
         {
-            uint32_t pa[3][4];
+            uint32_t pa[PPARTS][4];
             float pinv[2];
-            {   // a scale per row: a chunk whose p are all small still gets its 24 bits (one per warp and chunk lost
-                // ~3x of the accuracy against FP64)
+            {   // a scale per row: a chunk whose p are all small still gets full bit precision
                 float a[4][4], mx[2] = {0.0f, 0.0f};
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {   // a0: row gid, cells tig * 4 ..; a1: row gid + 8; a2 / a3: cells 16 + ...
@@ -1378,17 +1402,35 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 for (int rh = 0; rh < 2; ++rh) {
 #pragma unroll
                     for (int o = 1; o < 4; o <<= 1) mx[rh] = fmaxf(mx[rh], __shfl_xor_sync(0xffffffffu, mx[rh], o));
-                    up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
-                    pinv[rh] = mx[rh] * (1.0f / 127.0f);
+                    if constexpr (PPARTS == 1) {
+                        up[rh] = mx[rh] > 0.0f ? 255.0f / mx[rh] : 0.0f;
+                        pinv[rh] = mx[rh] * (1.0f / 255.0f);
+                    } else {
+                        up[rh] = mx[rh] > 0.0f ? 127.0f / mx[rh] : 0.0f;
+                        pinv[rh] = mx[rh] * (1.0f / 127.0f);
+                    }
                 }
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    int hh[4], ll[4], mm[4];
+                    if constexpr (PPARTS == 3) {
+                        int hh[4], ll[4], mm[4];
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
-                    pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
-                    pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
-                    pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                        for (int e = 0; e < 4; ++e) split3(a[r][e] * up[r & 1], hh[e], ll[e], mm[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                        pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
+                    } else if constexpr (PPARTS == 2) {
+                        int hh[4], ll[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) split2(a[r][e] * up[r & 1], hh[e], ll[e]);
+                        pa[0][r] = pack4(hh[0], hh[1], hh[2], hh[3]);
+                        pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
+                    } else {
+                        int uu[4];
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) uu[e] = max(0, min(255, __float2int_rn(a[r][e] * up[r & 1])));
+                        pa[0][r] = pack4(uu[0], uu[1], uu[2], uu[3]);
+                    }
                 }
             }
             // B: this thread's 8 dims (gid * 8 .. + 7) of cells tig * 4 .. + 3 (b0) and 16 + tig * 4 .. + 3 (b1)
@@ -1411,15 +1453,32 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
             const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                int ch[4] = {0, 0, 0, 0};
                 const uint32_t b[2] = {bv[0][j], bv[1][j]};
-                imma16832(ch, pa[0], b);
-                imma16832(cl, pa[1], b);
-                imma16832_us(cm, pa[2], b);
-                acc[j][0] = fmaf(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
-                acc[j][1] = fmaf(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
-                acc[j][2] = fmaf(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
-                acc[j][3] = fmaf(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                if constexpr (PPARTS == 1) {
+                    imma16832_us(ch, pa[0], b);
+                    acc[j][0] = fmaf(acc[j][0], a0, (float) ch[0] * pinv[0]);
+                    acc[j][1] = fmaf(acc[j][1], a0, (float) ch[1] * pinv[0]);
+                    acc[j][2] = fmaf(acc[j][2], a1, (float) ch[2] * pinv[1]);
+                    acc[j][3] = fmaf(acc[j][3], a1, (float) ch[3] * pinv[1]);
+                } else if constexpr (PPARTS == 2) {
+                    int cl[4] = {0, 0, 0, 0};
+                    imma16832(ch, pa[0], b);
+                    imma16832(cl, pa[1], b);
+                    acc[j][0] = fmaf(acc[j][0], a0, join2(ch[0], cl[0]) * pinv[0]);
+                    acc[j][1] = fmaf(acc[j][1], a0, join2(ch[1], cl[1]) * pinv[0]);
+                    acc[j][2] = fmaf(acc[j][2], a1, join2(ch[2], cl[2]) * pinv[1]);
+                    acc[j][3] = fmaf(acc[j][3], a1, join2(ch[3], cl[3]) * pinv[1]);
+                } else {
+                    int cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
+                    imma16832(ch, pa[0], b);
+                    imma16832(cl, pa[1], b);
+                    imma16832_us(cm, pa[2], b);
+                    acc[j][0] = fmaf(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
+                    acc[j][1] = fmaf(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
+                    acc[j][2] = fmaf(acc[j][2], a1, join3(ch[2], cl[2], cm[2]) * pinv[1]);
+                    acc[j][3] = fmaf(acc[j][3], a1, join3(ch[3], cl[3], cm[3]) * pinv[1]);
+                }
             }
         }
         r_nxt = row_of(cell_nn);
@@ -1461,23 +1520,24 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     }
 }
 
-template <bool GATED = false>
-bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
-                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
-                 const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0) {
+template <bool GATED, int QPARTS, int PPARTS>
+bool launch_i8v3_inst(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                      const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+                      const float* qf, uint16_t* o16, int64_t ld16) {
     static bool attr[64] = {};
     int dev = 0;
     cudaGetDevice(&dev);
     const int bytes = (int) sizeof(Smem3);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
-            cudaSuccess) {
+        if (cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED, QPARTS, PPARTS>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
         // the shared-memory side of the L1 split as large as it goes, so four blocks fit an SM on sm_86/sm_89/sm_120
-        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(prompt_attn_i8v3_kernel<GATED, QPARTS, PPARTS>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
         attr[dev] = true;
     }
@@ -1485,7 +1545,7 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8v3_kernel<GATED><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8v3_kernel<GATED, QPARTS, PPARTS><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, page_shift, scale_log2,
             GATED ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
@@ -1495,10 +1555,30 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prompt_attn_batch (v3%s): %s\n", GATED ? " gated" : "", cudaGetErrorString(e));
+        std::fprintf(stderr, "qsa_prompt_attn_batch (v3%s %d/%d): %s\n", GATED ? " gated" : "", QPARTS, PPARTS,
+                     cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
+}
+
+template <bool GATED = false>
+bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st,
+                 const float* qf = nullptr, uint16_t* o16 = nullptr, int64_t ld16 = 0) {
+    // STRATA_QSA_IMMA_PARTS: 3 (or unset) = 3x3 (24-bit, bit-exact default); 2 = 2x2 (16-bit signed, ~1.5e-5, -33% IMMAs);
+    // 21 = 2x1 (Q 16-bit signed, P*vs 8-bit unsigned via imma16832_us, -50% IMMAs).
+    static const int imma_parts = [] {
+        const char* v = std::getenv("STRATA_QSA_IMMA_PARTS");
+        if (v == nullptr || v[0] == '\0') return 3;
+        const int p = std::atoi(v);
+        return (p == 2 || p == 21) ? p : 3;
+    }();
+    if (imma_parts == 2)
+        return launch_i8v3_inst<GATED, 2, 2>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
+    if (imma_parts == 21)
+        return launch_i8v3_inst<GATED, 2, 1>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
+    return launch_i8v3_inst<GATED, 3, 3>(q, pools, ids, steps, cap, s, attn, n_q, st, qf, o16, ld16);
 }
 
 template <int KV_MODE, bool PF = false>

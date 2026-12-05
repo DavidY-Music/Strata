@@ -8,6 +8,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::prefill {
@@ -29,6 +30,10 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 /// epilogue - `gated` is never written.  gfx11 and CUDA sm_80+; false (nothing launched) elsewhere.
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+/// CUDA (STRATA_PF_UPMIX_XN16=1): gr_upmix reading BF16 xn16 (token stride ldx) directly instead of recomputing
+/// R * rs * w_norm from FP32 R (halves epilogue DRAM read traffic). Returns false elsewhere.
+bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, int64_t ldx,
+                   float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
@@ -37,6 +42,16 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 void gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx,
                              const uint16_t* w_inj_next, float* inj_out);
+/// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): 1-block-per-token fused moe_combine_bf16 + gr_write_norm_rs[_inject].
+/// Computes bo in registers (eliminating m.bo DRAM write/read) and stores inj_out directly (no memset, no atomicAdd).
+void gr_combine_bf16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                                   const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                   const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                                   void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+void gr_combine_bf16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                                          const float* shared, const float* sg, const float* inj, int64_t inj_ld,
+                                          const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                                          void* stream, int64_t ldx, const uint16_t* w_inj_next, float* inj_out);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
@@ -95,6 +110,13 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 /// CUDA: returns the minimum chunk size T (128) for which gdn_recurrence is guaranteed to run the split tensor-core
 /// scan with fused output norm (writing y16 directly without touching FP32 `y`), or 0 when not active.
 int64_t gdn_tc_fused_norm_min_t();
+/// CUDA: gdn_recurrence / gdn_recurrence_state_only borrowing `ext_scratch` (`ext_bytes` bytes, 16-B aligned) for the
+/// tensor-core prep/scan scratch when large enough, avoiding a permanent cudaMalloc.
+void gdn_recurrence_ext(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                        const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream,
+                        int64_t ld16, void* ext_scratch, size_t ext_bytes);
+void gdn_recurrence_state_only_ext(float* state, const float* h, const float* gate, const float* beta, float* y,
+                                   int64_t T, void* stream, void* ext_scratch, size_t ext_bytes);
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).

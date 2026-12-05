@@ -1004,6 +1004,30 @@ inline bool pf_fuse_inject() {
     return false;
 #endif
 }
+// STRATA_PF_FUSE_COMBINE_WRITE (default ON on CUDA when HC==4 && N==2560, =0 opts out): 1-block-per-token fused
+// moe_combine_bf16 + gr_write_norm_rs[_inject] (eliminates m.bo DRAM round-trip, cudaMemsetAsync, and atomicAdds).
+inline bool pf_fuse_combine_write() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    static const bool on = [] {
+        if constexpr (HC != 4 || N != 2560) return false;
+        const char* e = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
+        return e == nullptr ? true : e[0] != '0';
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+// STRATA_PF_UPMIX_XN16 (opt-in =1, default 0): gr_upmix reads BF16 m.xn16 instead of FP32 m.R + m.grs + w_norm
+// (halves epilogue DRAM read traffic).
+inline bool pf_upmix_xn16() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    static const bool on = [] { const char* e = std::getenv("STRATA_PF_UPMIX_XN16"); return e != nullptr && e[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
@@ -1742,6 +1766,8 @@ struct Prefill::Impl {
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
+    uint8_t* gdn_tc_buf = nullptr;           // unused tail of m.region during GDN (borrowed GtcScratch, zero cudaMalloc)
+    size_t gdn_tc_bytes = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
@@ -3045,10 +3071,21 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.y = a2.take<float>(T * ZV, ok);
             m.y_h = a2.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         }
+        // Borrow unused tail of m.region during GDN recurrence (m.qkv in a1 is dead by then) for GtcScratch:
+        const uint64_t gdn_rec_used = (a.used + a2.used + 255ull) & ~255ull;
+        if (region > gdn_rec_used) {
+            m.gdn_tc_buf = base + gdn_rec_used;
+            m.gdn_tc_bytes = (size_t) (region - gdn_rec_used);
+        } else {
+            m.gdn_tc_buf = nullptr;
+            m.gdn_tc_bytes = 0;
+        }
 #else
         m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+        m.gdn_tc_buf = nullptr;
+        m.gdn_tc_bytes = 0;
 #endif
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
@@ -3101,9 +3138,18 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (hcr) {   // STRATA_PF_HC_REGION: the hyper-connection read's set, from the region's start like the others
             Alloc h;
             h.base = base; h.cap = region; h.owned = &m.owned;
-            m.xn16 = h.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = h.take<float>(T * LR, ok);
-            m.lo16 = h.take<uint16_t>(T * LR, ok); m.gated = h.take<float>(T * D, ok);
+            // Place lo/lo16/gated first from base upward, and m.xn16 at the tail of m.region (256-B aligned) so m.xn16
+            // is disjoint from MoE's live combine inputs {w, slot_dev, Dm, shared, sg} for fused combine+write.
+            m.lo = h.take<float>(T * LR, ok); m.lo16 = h.take<uint16_t>(T * LR, ok); m.gated = h.take<float>(T * D, ok);
             if (bf16x2_hc(m.f16_io)) { m.xn16_lo = h.take<uint16_t>(T * D, ok); m.lo16_lo = h.take<uint16_t>(T * LR, ok); }
+            const size_t xn16_elems = T * (D + (hc_pad() ? XN_PAD : 0));
+            const size_t xn16_bytes = (xn16_elems * sizeof(uint16_t) + 256 + 255) & ~(size_t) 255;
+            const size_t xn16_off = region >= xn16_bytes ? ((size_t) (region - xn16_bytes) & ~(size_t) 255) : 0;
+            if (region >= xn16_bytes && xn16_off >= h.used) {
+                m.xn16 = reinterpret_cast<uint16_t*>(base + xn16_off);
+            } else {
+                m.xn16 = h.take<uint16_t>(xn16_elems, ok);
+            }
         }
         if (base == nullptr) ok = false;
     }
@@ -5569,14 +5615,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     static int checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                    const bool use_upmix_xn16 = pf_upmix_xn16() && !m.xn16_lo && !m.xn_f16 && !m.f16_io && !xf16;
+#else
+                    const bool use_upmix_xn16 = false;
+#endif
                     if (checks > 0) {   // the default pair first, kept for the comparison
                         --checks;
                         if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                         gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
                         std::vector<float> ref((size_t) T * N), got((size_t) T * N);
                         cudaMemcpyAsync(ref.data(), m.mixed, ref.size() * 4, cudaMemcpyDeviceToHost, m.cs);
-                        upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        if (use_upmix_xn16)
+                            upmixed = gr_upmix_xn16(m.lo16, (const uint16_t*) wu->data, m.xn16, ldx,
+                                                    m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                        else
+#endif
+                            upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
+                                               m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
                         cudaMemcpyAsync(got.data(), m.mixed, got.size() * 4, cudaMemcpyDeviceToHost, m.cs);
                         cudaStreamSynchronize(m.cs);
                         double e2 = 0, r2 = 0, emax = 0;
@@ -5586,10 +5643,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         std::fprintf(stderr, "strata: STRATA_HC_UPMIX_CHECK layer %lld half %d T %lld: mixed rel RMS %.3e, "
                                      "max |diff| %.3e (%s)\n", (long long) l, half, (long long) T,
-                                     std::sqrt(e2 / std::max(r2, 1e-30)), emax, upmixed ? "upmix" : "upmix refused");
+                                     std::sqrt(e2 / std::max(r2, 1e-30)), emax,
+                                     upmixed ? (use_upmix_xn16 ? "upmix_xn16" : "upmix") : "upmix refused");
                     } else {
-                        upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
-                                           mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        if (use_upmix_xn16)
+                            upmixed = gr_upmix_xn16(m.lo16, (const uint16_t*) wu->data, m.xn16, ldx,
+                                                    mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
+                        else
+#endif
+                            upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, m.R, m.grs, (const float*) wn->data,
+                                               mixed_out, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
@@ -5608,6 +5672,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
+                bool combine_deferred = false;
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
                     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
@@ -5673,11 +5738,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
-                    } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
+                    } else if (kva_state_only && !kva_gdn_norm) {   // KVA: the recurrence without the output normalization
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        gdn_recurrence_state_only_ext(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs, m.gdn_tc_buf, m.gdn_tc_bytes);
+#else
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
-                    else
+#endif
+                    } else {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        gdn_recurrence_ext(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h,
+                                           T, m.cs, ld_y, m.gdn_tc_buf, m.gdn_tc_bytes);
+#else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+#endif
+                    }
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
@@ -8216,7 +8291,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
                     else if (dm16_used && rows_cpu == 0) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-                        moe_combine_bf16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                        static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+#ifdef STRATA_WITH_LOOP
+                        const bool next_ok_h1 = (sidx + 1 < loop_plan.size()) && !(loop_plan[sidx + 1].layer == 1 && ple_on);
+                        const bool loop_ok_h1 = !(loop_on && strata::kernels::loop_adapter().dual_coda) && !(loop_on && stp.materialize_after);
+#else
+                        const bool next_ok_h1 = (l + 1 < LE) && !(l + 1 == 1 && ple_on);
+                        const bool loop_ok_h1 = true;
+#endif
+                        const bool steered_h1 = strata::kernels::cvec().covers(l);
+                        const uint8_t* const xn_lo = reinterpret_cast<const uint8_t*>(m.xn16);
+                        const uint8_t* const xn_hi = xn_lo + (size_t) T * (size_t) ldx * sizeof(uint16_t);
+                        auto xn_disjoint = [&](const void* p, size_t bytes) -> bool {
+                            const uint8_t* a = reinterpret_cast<const uint8_t*>(p);
+                            return a + bytes <= xn_lo || a >= xn_hi;
+                        };
+                        const bool combine_disjoint =
+                            m.xn16 != nullptr && m.xn16_lo == nullptr &&
+                            xn_disjoint(m.w, (size_t) T * K * sizeof(float)) &&
+                            xn_disjoint(m.slot_dev, (size_t) T * K * sizeof(int32_t)) &&
+                            xn_disjoint(m.Dm, (size_t) T * K * N * sizeof(uint16_t)) &&
+                            xn_disjoint(m.shared, (size_t) T * N * sizeof(float)) &&
+                            xn_disjoint(m.sg, (size_t) T * sizeof(float));
+                        if (pf_fuse_combine_write() && !dbg_nan && !gr_unfused() && next_ok_h1 && loop_ok_h1 &&
+                            !steered_h1 && combine_disjoint) {
+                            combine_deferred = true;
+                        } else {
+                            moe_combine_bf16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                        }
 #else
                         moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
 #endif
@@ -8340,7 +8442,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           inj_alt != nullptr && win->kind == core::WeightKind::Bf16InF32 &&
                                           win->data != nullptr && win->q8_scale == nullptr &&
                                           win->ne0 == D && win->ne1 == HC;
-                    if (fuse_inj) {
+                    if (combine_deferred) {
+                        if (fuse_inj) {
+                            gr_combine_bf16_write_norm_rs_inject(m.R, reinterpret_cast<const uint16_t*>(m.Dm),
+                                                                 m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC,
+                                                                 (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
+                                                                 ldx, (const uint16_t*) win->data, inj_alt);
+                            inj_ready = true;
+                        } else {
+                            gr_combine_bf16_write_norm_rs(m.R, reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w,
+                                                          m.shared, m.sg, inj_cur, HC, (const float*) wnn->data, EPS,
+                                                          m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                            inj_ready = false;
+                        }
+                    } else if (fuse_inj) {
                         gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                                 T, m.cs, ldx, (const uint16_t*) win->data, inj_alt);
                         inj_ready = true;
@@ -10058,8 +10173,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
 #endif
                         pt.mark(kPfGdnRec, cs);
-                        if (!fused_gdn)
+                        if (!fused_gdn) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                            gdn_recurrence_ext(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y,
+                                               m.y_h, T, cs, 0, m.gdn_tc_buf, m.gdn_tc_bytes);
+#else
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+#endif
+                        }
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                         ++gdn_index;
