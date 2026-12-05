@@ -68,6 +68,13 @@ public:
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
+    /// STRATA_PF_DENSE_I8 (CUDA, opt-in): invalidate the cached INT8-quantized activation matrix when the caller
+    /// overwrites an activation buffer, and arm reuse across consecutive projections sharing the same X.
+    void invalidate_i8_x() {
+        last_i8_x_ptr_ = nullptr;
+        i8_x_cache_armed_ = true;
+    }
+
     /// STRATA_DEQUANT_SIDE=1 (gemm_dequant_side): a second dequant scratch of scratch_elems() elements, caller-owned
     /// like the first.  native() then dequantizes on a side stream into the two in turn, so a weight's dequant runs
     /// while the kernels queued ahead of its GEMM do; events order every write and read of each scratch, so the
@@ -144,6 +151,23 @@ private:
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    // STRATA_PF_DENSE_I8 (CUDA, opt-in): INT8 Tensor Core dense GEMM path (lazily allocated; 0 bytes when off).
+    int8_t* i8_x_ = nullptr;
+    size_t i8_x_bytes_ = 0;
+    float* i8_sx_ = nullptr;
+    int64_t i8_sx_cap_ = 0;
+    float* i8_sw_ = nullptr;
+    int64_t i8_sw_cap_ = 0;
+    bool i8_failed_ = false;
+    const void* last_i8_x_ptr_ = nullptr;
+    int64_t last_i8_x_T_ = 0;
+    int64_t last_i8_x_K_ = 0;
+    bool last_i8_x_bf16_ = false;
+    bool i8_x_cache_armed_ = false;
+    bool ensure_i8_bufs(int64_t need_sw);
+    /// Returns the number of leading rows [0, rows_done) completed via INT8 Tensor Core GEMM (0 = fallback full call).
+    int64_t dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_src, float* Y, int64_t T,
+                          int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx);
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's
