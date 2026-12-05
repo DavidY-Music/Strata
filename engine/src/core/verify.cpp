@@ -2178,7 +2178,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_USE_HIP)
             static const int qil_env = [] { const char* v = std::getenv("STRATA_QIL"); return v != nullptr ? std::atoi(v) : -1; }();
             const bool qil = qil_env >= 0 ? qil_env != 0 : (device_is_sm75() || device_is_sm89());
-            if (qil && n >= 2 && n <= 4 && g_mmvq_il()) {
+            if (qil && n >= 2 && n <= 8 && g_mmvq_il()) {
                 strata::kernels::native_quantize_q8_1_il(x, xq_, xil_, n_in, n, cs);
                 il_ready = true;
                 return;

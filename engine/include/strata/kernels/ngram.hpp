@@ -222,6 +222,9 @@ public:
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
     bool locked() const;
+    /// Waits for any background --ple-io ram page-touch/mlock thread started by `open()` to finish.
+    /// Idempotent and fast when warming already completed or was synchronous.
+    void wait_warm();
     /// Gives a resident lock back (Mmap mode): the pages stay mapped and cached, but the OS may reclaim them again, so the RAM counts as
     /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
     /// conversation cache no room (#4518).

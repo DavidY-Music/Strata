@@ -430,13 +430,13 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                                std::to_string((unsigned long long) (room >> 20)) + " MiB are free (2 GiB are kept back)";
                         return nullptr;
                     }
-                }
-                const int fe = posix_fallocate(fd, 0, (off_t) file_bytes);
-                if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
-                    close(fd);
-                    note = "not enough room for the shared arena " + shared_file + " (" +
-                           std::to_string((unsigned long long) (file_bytes >> 20)) + " MiB): " + std::strerror(fe);
-                    return nullptr;
+                    const int fe = posix_fallocate(fd, 0, (off_t) file_bytes);
+                    if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
+                        close(fd);
+                        note = "not enough room for the shared arena " + shared_file + " (" +
+                               std::to_string((unsigned long long) (file_bytes >> 20)) + " MiB): " + std::strerror(fe);
+                        return nullptr;
+                    }
                 }
             }
         }
@@ -1271,22 +1271,25 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     }
 }
 
-PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, Deferred)
+PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, Deferred,
+                         const std::string& shared_file, uint64_t shared_pack_hash)
     : capacity(bytes), bounds_(bounds) {
     if (bytes == 0 || bounds.size() < 2) return;
-    base = reserve(bytes, backing, note, std::string{}, 0, mapping_base, mapping_bytes,
+    base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes,
                    /*numa_placeable=*/true);
+    if (!shared_file.empty() && base != nullptr && mapping_base != nullptr)
+        shared_state = reinterpret_cast<std::atomic<uint64_t>*>(static_cast<char*>(mapping_base) +
+                                                                offsetof(SharedArenaHeader, reserved));
     if (base != nullptr && mapping_base == nullptr) {
         mapping_base = base;
         mapping_bytes = bytes;
     }
 #if defined(_WIN32)
     // Slice placement before the per-layer registration pipeline faults anything (see the first constructor).
-    // No shared_state check: this constructor takes no shared file, the arena is always process-private.
-    if (base && backing == PageBacking::NormalPages)
+    if (base && shared_state == nullptr && backing == PageBacking::NormalPages)
         place_arena_numa_slices_win(base, bytes, note);
 #elif defined(__linux__)
-    if (base && backing == PageBacking::NormalPages)
+    if (base && shared_state == nullptr && backing == PageBacking::NormalPages)
         place_arena_numa_slices(base, bytes, note);
 #endif
     slice_bytes = 1;   // sliced: one registration per layer
@@ -1320,6 +1323,108 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
         }
     }
     ready.store(INT_MAX, std::memory_order_release);   // every slice done (or given up on)
+}
+
+void PinnedArena::register_slices_parallel(int reg_threads, std::atomic<int>& ready,
+                                           const std::function<void(int, const uint8_t*)>& on_slice,
+                                           const std::atomic<bool>* cancel) {
+    const int n = (int) bounds_.size() - 1;
+    if (base == nullptr || n <= 0) {
+        ready.store(INT_MAX, std::memory_order_release);
+        return;
+    }
+    if (arena_no_register()) {
+        note = "arena unregistered (STRATA_ARENA_PIN_GIB=none / UMA); " + note;
+        ready.store(INT_MAX, std::memory_order_release);
+        return;
+    }
+    bool page_aligned = true;
+    for (int k = 1; k < n; ++k) {
+        if ((bounds_[(size_t) k] & 4095ull) != 0) { page_aligned = false; break; }
+    }
+    int threads = std::max(1, std::min(reg_threads, n));
+    if (!page_aligned) threads = 1;
+
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    std::vector<uint8_t> done_mask((size_t) n, 0);
+    std::atomic<int> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex mu;
+
+    auto worker = [&](bool set_dev) {
+#if defined(__linux__)
+        // Clear any single-core affinity inherited from the host thread (--host-core first) so parallel
+        // registration threads spread across all cores and do not compete on CPU 0.
+        {
+            cpu_set_t all;
+            CPU_ZERO(&all);
+            const int ncpu = std::min((int) CPU_SETSIZE, (int) std::max(1u, std::thread::hardware_concurrency()));
+            for (int c = 0; c < ncpu; ++c) CPU_SET(c, &all);
+            (void) sched_setaffinity(0, sizeof all, &all);
+        }
+#endif
+        if (set_dev) (void) cudaSetDevice(dev);
+        for (;;) {
+            if (failed.load(std::memory_order_acquire)) break;
+            if (cancel != nullptr && cancel->load(std::memory_order_acquire)) break;
+            const int i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n) break;
+            const uint64_t off = bounds_[(size_t) i];
+            const uint64_t len = bounds_[(size_t) i + 1] - off;
+            if (register_range(*this, (uint8_t*) base + off, len) != cudaSuccess) {
+                (void) cudaGetLastError();
+                failed.store(true, std::memory_order_release);
+                break;
+            }
+            void* dp = nullptr;
+            if (cudaHostGetDevicePointer(&dp, (void*) ((uint8_t*) base + off), 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dp = nullptr;
+            }
+            if (on_slice) on_slice(i, (const uint8_t*) dp);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                slice_starts.push_back(off);
+                done_mask[(size_t) i] = 1;
+                ++registered_slices;
+                if (threads == 1) {
+                    registered_bytes = off + len;
+                    ready.store(i + 1, std::memory_order_release);
+                }
+            }
+        }
+    };
+
+    if (threads > 1) {
+        std::vector<std::thread> pool;
+        pool.reserve((size_t) (threads - 1));
+        for (int t = 1; t < threads; ++t) pool.emplace_back(worker, true);
+        worker(false);
+        for (auto& th : pool) th.join();
+    } else {
+        worker(false);
+    }
+
+    int prefix = 0;
+    while (prefix < n && done_mask[(size_t) prefix]) ++prefix;
+    registered_bytes = (prefix > 0) ? bounds_[(size_t) prefix] : 0;
+    std::sort(slice_starts.begin(), slice_starts.end());
+    note = "cudaHostRegister per layer (" + std::to_string(threads) + " thr): " +
+           std::to_string(registered_slices) + " of " + std::to_string(n) + " slices pinned; " + note;
+    const bool cancelled = (cancel != nullptr && cancel->load(std::memory_order_acquire));
+    if (prefix < n && !cancelled && base != nullptr && shared_state == nullptr) {
+        const char* env = std::getenv("STRATA_ARENA_LOCK");
+        if (backing == PageBacking::LargePages) {
+            note = "large pages are resident without a lock; " + note;
+        } else if (env == nullptr || std::string(env) != "0") {
+            const strata::platform::LockResult lr =
+                strata::platform::lock_resident((uint8_t*) base + registered_bytes, capacity - registered_bytes);
+            locked_bytes = lr.locked_bytes;
+            note = lr.note + "; " + note;
+        }
+    }
+    ready.store(INT_MAX, std::memory_order_release);
 }
 
 PinnedArena::~PinnedArena() {

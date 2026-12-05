@@ -165,16 +165,19 @@ public:
     /// while all dense projections, shared/routed experts and the draft head read their weights once across the batch.
     struct BatchSlotDraft {
         MtpDrafter* slot = nullptr;       ///< owns the slot's K/V state and PLE session
-        const float* R_rows = nullptr;    ///< device: slot's verified final residual rows [2, hc * n_embd]
+        const float* R_rows = nullptr;    ///< device: slot's verified final residual rows [keep, hc * n_embd]
         const int32_t* tokens = nullptr;  ///< host: slot's verified output tokens [keep]
         int64_t pos0 = 0;                 ///< cell index of row 0
-        int keep = 1;                     ///< accepted rows in this verify window (1 or 2)
+        int keep = 1;                     ///< accepted rows in this verify window (1..slot->max_t())
         int32_t* out_drafts = nullptr;    ///< host output buffer (at least slot->max_t() - 1 entries)
-        float* out_prob = nullptr;        ///< optional host output for draft 0's probability
+        float* out_prob = nullptr;        ///< optional host output for draft probabilities (1 or max_drafts entries)
+        int max_drafts = 1;               ///< how many drafts to produce for this slot (1..slot->max_t() - 1)
+        int* out_n_drafts = nullptr;      ///< optional host output: number of drafts emitted (1..max_drafts)
+        float min_p = 0.0f;               ///< stop chaining this slot when previous step probability < min_p
     };
     /// True when every item meets the preconditions for batched multi-slot drafting; false falls back cleanly to per-slot draft().
     bool can_draft_slots(const BatchSlotDraft* items, int n_items) const;
-    /// Executes one batched multi-slot draft round (1 draft per slot) on this drafter's stream and workspace.
+    /// Executes one batched multi-slot draft round (1..max_drafts per slot) on this drafter's stream and workspace.
     bool draft_slots(const BatchSlotDraft* items, int n_items, std::string& err);
 
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
@@ -283,8 +286,12 @@ private:
                             const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err);
     bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
                            std::string& err);
+    bool capture_batch_front(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu,
+                             cudaGraphExec_t& out_exec, std::string& err);
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
                              QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err);
+    bool capture_batch_step(const std::vector<uintptr_t>& key, int n_acc, QsaState* const* states_acc,
+                            cudaGraphExec_t& out_exec, std::string& err);
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)

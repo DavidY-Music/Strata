@@ -147,6 +147,8 @@ public:
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of STRATA_HC_Q8 (the tensor then has no copy in the arena).
     bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
+    /// Full path to a pack backing file by `WeightRef::file_id` (empty if unknown or not loaded).
+    std::string pack_file_path(int file_id) const;
 
     const WeightRef* find(const std::string& name) const;
     /// STRATA_HC_Q8: the hyper-connection projections (`blk.*.hc_{attn,ffn}_{down,up}.weight`) the loader SKIPPED

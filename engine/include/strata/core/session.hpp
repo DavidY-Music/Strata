@@ -96,10 +96,20 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool slim_slot = false, bool share_rope = false,
+                       bool elastic_idx = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// `slim_slot`: omit legacy 1-token scratch buffers (unused by Verifier/Prefill/MtpDrafter batch slots).
+/// `share_rope`: borrow another session's RoPE cos/sin table (saves 64 MiB/slot at 256K).
+/// `elastic_idx`: back each QSA layer's `idx_pooled` with a VMM range mapped on demand (saves 384 MiB/slot at 256K).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, bool slim_slot = false,
+                      const QsaState* share_rope = nullptr, bool elastic_idx = false);
+/// Per-session elastic `idx_pooled` helpers (operate over all owned QSA layers of `s`).
+int64_t session_idx_elastic_cells(const SessionState& s);
+int64_t session_idx_elastic_need(const SessionState& s, int64_t cells);
+bool session_idx_elastic_grow(SessionState& s, int64_t cells, const std::function<VmmChunk()>& take);
+int64_t session_idx_elastic_shrink(SessionState& s, int64_t cells, const std::function<void(VmmChunk)>& give);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

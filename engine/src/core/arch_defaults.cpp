@@ -234,6 +234,10 @@ static std::vector<std::pair<std::string, std::string>> parallel_stack_table() {
         {"STRATA_BATCH_ATTN_ROWS", "1"},
         {"STRATA_BATCH_SELF_COMMIT", "1"},
         {"STRATA_QSA_SLOTS", "1"},
+        {"STRATA_BATCH_SIDE_MIXER", "1"},
+        {"STRATA_BATCH_QSA_STREAM_OPT", "1"},
+        {"STRATA_BATCH_MTP_FUSED", "1"},
+        {"STRATA_PREFILL_CPU_SHARE_BATCH", "1"},
     };
 }
 

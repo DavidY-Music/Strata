@@ -37,8 +37,8 @@ int main() {
     unset("STRATA_GFX1151_DEFAULTS");
     // 0.2.10: the parallel-request stack, Windows gfx1151 with 2 or more batch slots only
     unset("STRATA_GFX1151_DEFAULTS");
-    CHECK(parallel_default_env("gfx1151", true, 4).size() == 9);
-    CHECK(parallel_default_env("gfx1151:sramecc-:xnack-", true, 2).size() == 9);
+    CHECK(parallel_default_env("gfx1151", true, 4).size() == 13);
+    CHECK(parallel_default_env("gfx1151:sramecc-:xnack-", true, 2).size() == 13);
     CHECK(parallel_default_env("gfx1151", true, 1).empty());
     CHECK(parallel_default_env("gfx1151", true, 0).empty());
     CHECK(parallel_default_env("gfx1151", false, 4).empty());      // Linux: the launcher sets its own stack
@@ -48,9 +48,9 @@ int main() {
     CHECK(parallel_default_env("gfx1151", true, 4).empty());
     unset("STRATA_GFX1151_DEFAULTS");
     for (const auto& kv : parallel_default_env("gfx1151", true, 4)) CHECK(kv.first != "STRATA_BATCH_CONCURRENT_READ");
-    // the same nine on Linux CUDA with 2 or more slots (was serve/server.py PARALLEL_STACK_ENV)
-    CHECK(parallel_default_env_cuda(true, 2).size() == 9);
-    CHECK(parallel_default_env_cuda(true, 8).size() == 9);
+    // the same thirteen on Linux CUDA with 2 or more slots (was serve/server.py PARALLEL_STACK_ENV + Sprint 12 parallel defaults)
+    CHECK(parallel_default_env_cuda(true, 2).size() == 13);
+    CHECK(parallel_default_env_cuda(true, 8).size() == 13);
     CHECK(parallel_default_env_cuda(true, 1).empty());
     CHECK(parallel_default_env_cuda(true, 0).empty());
     CHECK(parallel_default_env_cuda(false, 4).empty());            // HIP, Windows, Metal, SYCL builds
@@ -61,7 +61,7 @@ int main() {
         unset("STRATA_QSA_SLOTS");
         put("STRATA_CKPT_POOL", "0");                               // the user's =0 stays
         const auto set = apply_parallel_defaults_cuda(true, 4);
-        CHECK(set.size() == 8);
+        CHECK(set.size() == 12);
         CHECK(std::getenv("STRATA_CKPT_POOL") != nullptr && std::string(std::getenv("STRATA_CKPT_POOL")) == "0");
         CHECK(std::getenv("STRATA_QSA_SLOTS") != nullptr && std::string(std::getenv("STRATA_QSA_SLOTS")) == "1");
         for (const auto& kv : cuda) unset(kv.first.c_str());

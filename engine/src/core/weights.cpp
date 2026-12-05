@@ -210,6 +210,12 @@ bool WeightTable::index_code_bits(const std::string& pack_dir, const std::string
     return index_code_bits_impl(pack_dir, name, code_bits, err);
 }
 
+std::string WeightTable::pack_file_path(int file_id) const {
+    const char* fn = file_name(file_id);
+    if (fn == nullptr || pack_dir_.empty()) return {};
+    return pack_dir_ + "/" + fn;
+}
+
 bool WeightTable::read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const {
     const auto it = table_.find(name);
     if (it == table_.end()) { err = name + ": no such tensor"; return false; }
@@ -339,15 +345,46 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // STAGE_OUT IS TWICE STAGE_IN because a conversion can now GROW: widening an fp16 scale plane to f32
     // doubles it.  Sized at CHUNK it would have written 8 MiB past the end of a pinned allocation for every
     // one of the 90 widened tensors - a heap corruption that would have been blamed on whatever ran next.
-    void* stage_in = nullptr;
-    void* stage_out = nullptr;
-    if (cudaHostAlloc(&stage_in, CHUNK, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&stage_out, CHUNK * 2, cudaHostAllocDefault) != cudaSuccess) {
+    // Double-buffered pinned staging + non-blocking copy stream so disk/page-cache reads & CPU conversions
+    // overlap H2D DMA transfers. Falls back to single-buffered sync if the 2nd buffer or stream cannot be created.
+    void* stage_in[2] = {nullptr, nullptr};
+    void* stage_out[2] = {nullptr, nullptr};
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t slot_done[2] = {nullptr, nullptr};
+    bool slot_busy[2] = {false, false};
+    if (cudaHostAlloc(&stage_in[0], CHUNK, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(&stage_out[0], CHUNK * 2, cudaHostAllocDefault) != cudaSuccess) {
         err = "cudaHostAlloc for the staging buffers failed";
-        if (stage_in) cudaFreeHost(stage_in);
-        if (stage_out) cudaFreeHost(stage_out);
+        if (stage_in[0]) cudaFreeHost(stage_in[0]);
+        if (stage_out[0]) cudaFreeHost(stage_out[0]);
         return false;
     }
+    bool async_ok = (cudaHostAlloc(&stage_in[1], CHUNK, cudaHostAllocDefault) == cudaSuccess &&
+                     cudaHostAlloc(&stage_out[1], CHUNK * 2, cudaHostAllocDefault) == cudaSuccess &&
+                     cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&slot_done[0], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&slot_done[1], cudaEventDisableTiming) == cudaSuccess);
+    if (!async_ok) {
+        (void) cudaGetLastError();
+        if (slot_done[0]) { cudaEventDestroy(slot_done[0]); slot_done[0] = nullptr; }
+        if (slot_done[1]) { cudaEventDestroy(slot_done[1]); slot_done[1] = nullptr; }
+        if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
+        if (stage_in[1]) { cudaFreeHost(stage_in[1]); stage_in[1] = nullptr; }
+        if (stage_out[1]) { cudaFreeHost(stage_out[1]); stage_out[1] = nullptr; }
+    }
+    auto cleanup_stage = [&]() {
+        if (copy_stream) {
+            (void) cudaStreamSynchronize(copy_stream);
+            cudaStreamDestroy(copy_stream);
+            copy_stream = nullptr;
+        }
+        for (int b = 0; b < 2; ++b) {
+            if (slot_done[b]) { cudaEventDestroy(slot_done[b]); slot_done[b] = nullptr; }
+            if (stage_in[b]) { cudaFreeHost(stage_in[b]); stage_in[b] = nullptr; }
+            if (stage_out[b]) { cudaFreeHost(stage_out[b]); stage_out[b] = nullptr; }
+        }
+    };
+    int buf_cur = 0;
 
     uint8_t* dst_base = (uint8_t*) arena_base;
     std::FILE* cur = nullptr;
@@ -390,7 +427,8 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
             err = r.name + ": this pack holds the tensor only in its GGUF form (run with --native SHARD1)";
-            cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+            if (cur) std::fclose(cur);
+            cleanup_stage();
             return false;
         }
         if (r.file != cur_file) {
@@ -398,7 +436,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             const char* fn = file_name(r.file);
             const std::string p = pack_dir + "/" + (fn ? fn : "?");
             cur = std::fopen(p.c_str(), "rb");
-            if (!cur) { err = "cannot open " + p; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+            if (!cur) { err = "cannot open " + p; cleanup_stage(); return false; }
             cur_file = r.file;
 #if !defined(_WIN32)
             // ask for this file's remaining rows up front so their reads overlap
@@ -468,14 +506,15 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             err = buf;
             bad = true;
         }
-        if (bad) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+        if (bad) { if (cur) std::fclose(cur); cleanup_stage(); return false; }
 
         for (int si = 0; si < n_segs; ++si) {
             const Seg& s = segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
             if (widening && (s.src_bytes & 1ull)) {
                 err = r.name + ": an fp16 plane with an odd source byte count";
-                cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                if (cur) std::fclose(cur);
+                cleanup_stage();
                 return false;
             }
             uint64_t done = 0;
@@ -484,14 +523,25 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // WIDENING NEVER SPLITS AN ELEMENT.  CHUNK is even, so a full chunk cannot, but the tail of a
                 // plane whose length is odd would - and half an fp16 is a plausible-looking scale.
                 if (widening && (n & 1ull)) {
-                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; if (cur) std::fclose(cur); cleanup_stage(); return false; }
                     n -= 1;
                 }
-                if (!read_at(cur, r.src_off + s.src_off + done, stage_in, (size_t) n, err, r.name.c_str())) {
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                const int b = async_ok ? buf_cur : 0;
+                if (async_ok && slot_busy[b]) {
+                    if (cudaEventSynchronize(slot_done[b]) != cudaSuccess) {
+                        err = "cudaEventSynchronize failed for " + r.name;
+                        if (cur) std::fclose(cur);
+                        cleanup_stage();
+                        return false;
+                    }
+                    slot_busy[b] = false;
+                }
+                if (!read_at(cur, r.src_off + s.src_off + done, stage_in[b], (size_t) n, err, r.name.c_str())) {
+                    if (cur) std::fclose(cur);
+                    cleanup_stage();
                     return false;
                 }
-                const uint8_t* src = (const uint8_t*) stage_in;
+                const uint8_t* src = (const uint8_t*) stage_in[b];
                 const void* host_src = src;
                 uint64_t out_bytes = n;
                 uint64_t out_at = s.dst_off + done;
@@ -505,28 +555,28 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                         // this is a copy with a stride.
                         const uint64_t elems = n / 4;
                         out_bytes = elems * 2;
-                        uint8_t* o = (uint8_t*) stage_out;
+                        uint8_t* o = (uint8_t*) stage_out[b];
                         for (uint64_t i = 0; i < elems; ++i) {
                             uint32_t v;
                             std::memcpy(&v, src + i * 4, 4);
                             const uint16_t h = (uint16_t) (v >> 16);
                             std::memcpy(o + i * 2, &h, 2);
                         }
-                        host_src = stage_out;
+                        host_src = stage_out[b];
                         out_at = s.dst_off + done / 2;
                         break;
                     }
                     case Conv::ToF16: {
                         const uint64_t elems = n / 4;
                         out_bytes = elems * 2;
-                        uint8_t* o = (uint8_t*) stage_out;
+                        uint8_t* o = (uint8_t*) stage_out[b];
                         for (uint64_t i = 0; i < elems; ++i) {
                             float v;
                             std::memcpy(&v, src + i * 4, 4);
                             const uint16_t h = strata::kernels::f16_from_f32(v);
                             std::memcpy(o + i * 2, &h, 2);
                         }
-                        host_src = stage_out;
+                        host_src = stage_out[b];
                         out_at = s.dst_off + done / 2;
                         break;
                     }
@@ -536,24 +586,38 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                         // it at all, and why doing it costs 10.88 MiB rather than a second kernel family.
                         const uint64_t elems = n / 2;
                         out_bytes = elems * 4;
-                        float* o = (float*) stage_out;
+                        float* o = (float*) stage_out[b];
                         for (uint64_t i = 0; i < elems; ++i) {
                             uint16_t h;
                             std::memcpy(&h, src + i * 2, 2);
                             o[i] = strata::kernels::f32_from_f16(h);
                         }
-                        host_src = stage_out;
+                        host_src = stage_out[b];
                         out_at = s.dst_off + done * 2;
                         break;
                     }
                 }
 
                 const double u0 = now_ms();
-                if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
-                    err = "cudaMemcpy failed for " + r.name;
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
-                    return false;
+                if (async_ok) {
+                    if (cudaMemcpyAsync(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice,
+                                        copy_stream) != cudaSuccess ||
+                        cudaEventRecord(slot_done[b], copy_stream) != cudaSuccess) {
+                        err = "cudaMemcpyAsync failed for " + r.name;
+                        if (cur) std::fclose(cur);
+                        cleanup_stage();
+                        return false;
+                    }
+                    slot_busy[b] = true;
+                    buf_cur ^= 1;
+                } else {
+                    if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
+                        cudaSuccess) {
+                        err = "cudaMemcpy failed for " + r.name;
+                        if (cur) std::fclose(cur);
+                        cleanup_stage();
+                        return false;
+                    }
                 }
                 upload_ms += now_ms() - u0;
                 done += n;
@@ -590,13 +654,17 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         }
     }
     if (cur) std::fclose(cur);
-    cudaFreeHost(stage_in);
-    cudaFreeHost(stage_out);
+    if (copy_stream && cudaStreamSynchronize(copy_stream) != cudaSuccess) {
+        err = "cudaStreamSynchronize after the load failed";
+        cleanup_stage();
+        return false;
+    }
+    cleanup_stage();
 
     report_.arena_bytes = pool;
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+    if (!async_ok && cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
     return true;
 }
 

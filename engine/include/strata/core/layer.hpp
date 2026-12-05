@@ -254,6 +254,7 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
+    int32_t idx_elastic = -1;        ///< VMM elastic idx_pooled index in layer.cpp's registry; -1: arena-backed
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -284,7 +285,8 @@ struct QsaState {
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0,
+                         bool elastic_idx = false);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
@@ -308,6 +310,19 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+/// Per-state VMM elastic `idx_pooled` (reserves VA for all pooled rows, maps 2 MiB physical chunks on demand).
+/// Cells this state's elastic idx_pooled can hold now (INT64_MAX if arena-backed).
+int64_t qsa_idx_elastic_cells(const QsaState& st);
+/// VMM chunks still to map for this state's elastic idx_pooled to hold `cells` cells.
+int64_t qsa_idx_elastic_need(const QsaState& st, int64_t cells);
+/// Maps chunks for this state's elastic idx_pooled up to `cells` cells (0 from `take()` allocates a new chunk),
+/// zeroing fresh chunks. Synchronous; nothing may be running on the device.
+bool qsa_idx_elastic_grow(QsaState& st, int64_t cells, const std::function<VmmChunk()>& take);
+/// Unmaps chunks past `cells` cells (0 unmaps all chunks), handed to `give` (null frees them). Returns chunk count.
+int64_t qsa_idx_elastic_shrink(QsaState& st, int64_t cells, const std::function<void(VmmChunk)>& give);
+/// Physical bytes currently mapped across all elastic idx_pooled ranges, and their full virtual size.
+uint64_t qsa_idx_elastic_mapped_bytes();
+uint64_t qsa_idx_elastic_full_bytes();
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
@@ -332,7 +347,7 @@ inline int qsa_kv_format(const QsaState& st) {
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0, bool elastic_idx = false);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

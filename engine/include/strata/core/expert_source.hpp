@@ -1493,6 +1493,25 @@ public:
     /// rate, because those are the two numbers that say whether the arena is the one that was asked for.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, int threads, std::string& err,
               uint64_t max_pinned_bytes = 0, const std::string& shared_arena_file = {});
+    /// Early async registration for an already-filled --shared-expert-arena file (Linux): maps the file and starts
+    /// per-layer cudaHostRegister on a background thread so it overlaps with dense/embed/head/mtp/kv/pf_warm loading.
+    /// Returns true if the shared arena was already filled and background registration started; returns false (with
+    /// empty `err`) if the file is absent/unfilled or ineligible, so the caller falls back to normal `open()`.
+    bool begin_shared_async(const std::string& pack_dir, int64_t n_layers, int64_t n_expert,
+                            const std::string& shared_arena_file, std::string& err);
+    /// Finalizes an arena started by `begin_shared_async`.
+    /// STRATA_ARENA_REG_BG (default 2):
+    ///   2 = map-only during startup (zero CUDA driver lock contention); call `start_shared_bg_reg()` right at READY.
+    ///   1 = start registration here (after pre-arena + pf_warm) and join via `wait_async_reg()` before READY.
+    ///   0 = start registration in `begin_shared_async` and join here.
+    bool finish_shared_async(std::string& err);
+    /// Launches deferred background per-layer cudaHostRegister (when STRATA_ARENA_REG_BG=2, default). Idempotent.
+    void start_shared_bg_reg();
+    /// True while deferred post-READY registration has not yet been launched (BG=2).
+    bool bg_reg_pending() const { return bg_reg_pending_; }
+    /// Waits for background registration (when STRATA_ARENA_REG_BG==1) to complete and updates note/pinned_bytes.
+    void wait_async_reg();
+    bool async_reg_active() const { return async_arena_ != nullptr; }
     /// Plan v0.3 P6: a native pack without experts.bin takes its experts from the model's GGUF: `native` is the
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }
@@ -1594,6 +1613,24 @@ private:
     /// index of the registered range holding [off, off + len), or -1
     int64_t pin_range_of(uint64_t off, uint64_t len) const;
     std::string gguf_;
+    // Async shared-arena per-layer registration state (begin_shared_async / finish_shared_async).
+    std::unique_ptr<std::atomic<const uint8_t*>[]> dev_slice_atomic_;
+    int64_t dev_slice_atomic_n_ = 0;
+    std::thread async_reg_thr_;
+    std::atomic<int> async_reg_ready_{0};
+    std::atomic<bool> async_reg_cancel_{false};
+    void* async_arena_ = nullptr;
+    std::string async_pack_dir_;
+    std::string async_path_;
+    int64_t async_n_layers_ = 0;
+    int64_t async_n_expert_ = 0;
+    bool async_from_gguf_ = false;
+    uint64_t async_want_ = 0;
+    int async_reg_dev_ = 0;
+    int async_reg_threads_ = 4;
+    int async_bg_mode_ = 2;
+    bool bg_reg_pending_ = false;
+    void launch_async_reg_thread(void* arena_ptr);
 };
 
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's

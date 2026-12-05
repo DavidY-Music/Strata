@@ -289,8 +289,15 @@ struct PleTable::Impl {
     strata::ngram::PleReader reader;
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
-    bool locked = false;
-    bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+    std::atomic<bool> locked{false};
+    std::atomic<bool> faulted{false};   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+    std::thread warm_thr;
+    std::atomic<bool> warm_cancel{false};
+    void join_warm(bool cancel) {
+        if (cancel) warm_cancel.store(true, std::memory_order_release);
+        if (warm_thr.joinable()) warm_thr.join();
+        warm_cancel.store(false, std::memory_order_release);
+    }
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -479,7 +486,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const strata::platform::LockResult lr =
             strata::platform::lock_resident((void*) impl_->data, need);
         if (lr.ok && lr.locked_bytes >= need) {
-            impl_->locked = true;
+            impl_->locked.store(true, std::memory_order_release);
         } else {
             // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
             if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
@@ -489,59 +496,71 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
             (void) sink;
         }
+        impl_->faulted.store(true, std::memory_order_release);
 #else
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
-        {
-            constexpr uintptr_t kPiece = 64ull << 20;
-            const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-            std::atomic<uintptr_t> next{0};
-            auto touch = [&] {
-                volatile uint8_t sink = 0;
-                for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
-                    for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
-                        sink = sink + *(const volatile uint8_t*) p;
-                (void) sink;
-            };
-            std::vector<std::thread> pool;
-            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
-            for (auto& t : pool) t.join();
-        }
-        // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
-        // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
-        struct rlimit rl {};
-        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < a1 - a0 &&
-            rl.rlim_max > rl.rlim_cur) {
-            const rlim_t room = (rlim_t) (a1 - a0) + ((rlim_t) 1 << 30);
-            const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
-            struct rlimit up = rl;
-            up.rlim_cur = want;
-            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
-                std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
-                             (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
-        }
-        if (mlock((const void*) a0, a1 - a0) == 0) {
-            impl_->locked = true;
+        const char* aw = std::getenv("STRATA_PLE_ASYNC_WARM");
+        const bool async_warm = (aw == nullptr || std::atoi(aw) != 0);
+        auto do_warm = [this, a0, a1] {
+            madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+            // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
+            // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
+            // and mlock only pins them.
+            {
+                constexpr uintptr_t kPiece = 64ull << 20;
+                const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
+                const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                std::atomic<uintptr_t> next{0};
+                auto touch = [&] {
+                    volatile uint8_t sink = 0;
+                    for (uintptr_t i; !impl_->warm_cancel.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < pieces;)
+                        for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
+                            sink = sink + *(const volatile uint8_t*) p;
+                    (void) sink;
+                };
+                std::vector<std::thread> pool;
+                for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+                for (auto& t : pool) t.join();
+            }
+            if (impl_->warm_cancel.load(std::memory_order_acquire)) return;
+            // #4671: a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login shell far more.  Raise the soft limit
+            // to what the hard limit allows first (no privilege needed); if the table still does not fit, say what to set.
+            struct rlimit rl {};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < a1 - a0 &&
+                rl.rlim_max > rl.rlim_cur) {
+                const rlim_t room = (rlim_t) (a1 - a0) + ((rlim_t) 1 << 30);
+                const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
+                struct rlimit up = rl;
+                up.rlim_cur = want;
+                if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
+                    std::fprintf(stderr, "strata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                                 (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+            }
+            if (mlock((const void*) a0, a1 - a0) == 0) {
+                impl_->locked.store(true, std::memory_order_release);
+            } else {
+                const int why = errno;
+                struct rlimit now {};
+                if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
+                    std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
+                                         "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
+                                         "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
+                                 (double) (a1 - a0) / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
+                else
+                    std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                                         "but may be reclaimed\n", std::strerror(why));
+            }
+            impl_->faulted.store(true, std::memory_order_release);
+        };
+        if (async_warm) {
+            impl_->warm_cancel.store(false, std::memory_order_release);
+            impl_->warm_thr = std::thread(do_warm);
         } else {
-            const int why = errno;
-            struct rlimit now {};
-            if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < a1 - a0)
-                std::fprintf(stderr, "strata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
-                                     "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
-                                     "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
-                             (double) (a1 - a0) / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
-            else
-                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
-                                     "but may be reclaimed\n", std::strerror(why));
+            do_warm();
         }
 #endif
-        impl_->faulted = true;
     }
     impl_->mode = io.mode;
     return true;
@@ -581,12 +600,17 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 #endif
 }
 
+void PleTable::wait_warm() {
+    impl_->join_warm(false);
+}
+
 void PleTable::close() {
+    impl_->join_warm(true);
     wait_prefetches();
     impl_->reader.close();
     impl_->pending = false;
-    impl_->locked = false;   // the unmap below releases the lock
-    impl_->faulted = false;
+    impl_->locked.store(false, std::memory_order_release);   // the unmap below releases the lock
+    impl_->faulted.store(false, std::memory_order_release);
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -599,12 +623,13 @@ void PleTable::close() {
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
-bool PleTable::locked() const { return impl_->locked; }
+bool PleTable::locked() const { return impl_->locked.load(std::memory_order_acquire); }
 bool PleTable::unlock() {
+    impl_->join_warm(true);
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (!impl_->locked || impl_->data == nullptr) return false;
+    if (!impl_->locked.load(std::memory_order_acquire) || impl_->data == nullptr) return false;
     strata::platform::unlock_resident((void*) impl_->data, impl_->n_rows * (uint64_t) impl_->rb);
-    impl_->locked = false;
+    impl_->locked.store(false, std::memory_order_release);
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }

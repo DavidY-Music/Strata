@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -95,10 +96,16 @@ struct PinnedArena {
     /// #285: reserve only; the caller registers the slices with register_slices(), on a thread, while its readers
     /// fill the ones already registered (one registration of the whole arena cost ~2.5 s at 33 GiB of 4 KB pages).
     struct Deferred {};
-    PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, Deferred);
+    PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, Deferred,
+                const std::string& shared_file = {}, uint64_t shared_pack_hash = 0);
     /// Registers the deferred slices in order, publishing how many are done in `ready`, and INT_MAX once it
     /// returns (a slice CUDA refuses ends the registration, and the rest is kept resident by the working-set lock).
     void register_slices(std::atomic<int>& ready);
+    /// Registers the deferred slices using up to `reg_threads` threads (clamped to 1 when interior bounds are not
+    /// 4 KiB page-aligned). Invokes `on_slice(slice_index, dev_ptr)` as each slice finishes registering.
+    void register_slices_parallel(int reg_threads, std::atomic<int>& ready,
+                                  const std::function<void(int, const uint8_t*)>& on_slice = {},
+                                  const std::atomic<bool>* cancel = nullptr);
     std::vector<uint64_t> bounds_;
     std::vector<uint64_t> slice_starts;
     /// #3431 (Windows, HIP): the address-space reservations under the GPU aliases of the registered ranges, released after them

@@ -11,6 +11,8 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +26,10 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace strata::core {
 namespace {
@@ -152,31 +158,79 @@ std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
     }
     return out;
 }
+void q8_0_of_bf16_into(const uint16_t* x, uint64_t n, uint8_t* out) {
+    const uint64_t nb = n / 32;
+    for (uint64_t b = 0; b < nb; ++b) {
+        float v[32], amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const uint32_t u = (uint32_t) x[b * 32 + j] << 16;
+            std::memcpy(&v[j], &u, 4);
+            amax = (std::max)(amax, std::fabs(v[j]));
+        }
+        const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint8_t* o = out + b * 34;
+        const uint16_t hb = half_bits(d);
+        std::memcpy(o, &hb, 2);
+        for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+    }
+}
 // A bf16 matrix (the pack file's values) as Q8_0, ggml's reference rounding; the blocks are independent, so a few threads
 std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     std::vector<uint8_t> out((size_t) (n / 32 * 34));
     const uint64_t nb = n / 32;
     auto work = [&](uint64_t b0, uint64_t b1) {
-        for (uint64_t b = b0; b < b1; ++b) {
-            float v[32], amax = 0.0f;
-            for (int j = 0; j < 32; ++j) {
-                const uint32_t u = (uint32_t) x[b * 32 + j] << 16;
-                std::memcpy(&v[j], &u, 4);
-                amax = (std::max)(amax, std::fabs(v[j]));
-            }
-            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-            uint8_t* o = out.data() + b * 34;
-            const uint16_t hb = half_bits(d);
-            std::memcpy(o, &hb, 2);
-            for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
-        }
+        q8_0_of_bf16_into(x + b0 * 32, (b1 - b0) * 32, out.data() + b0 * 34);
     };
     const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+    if (nt <= 1 || nb < 512) {
+        work(0, nb);
+        return out;
+    }
     std::vector<std::thread> pool;
-    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    pool.reserve(nt - 1);
+    for (unsigned i = 1; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    work(0, nb / nt);
     for (auto& th : pool) th.join();
     return out;
 }
+void parallel_memcpy(void* dst, const void* src, size_t n) {
+    if (n < (4u << 20)) {
+        std::memcpy(dst, src, n);
+        return;
+    }
+    const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+    if (nt <= 1) {
+        std::memcpy(dst, src, n);
+        return;
+    }
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    std::vector<std::thread> pool;
+    pool.reserve(nt - 1);
+    for (unsigned i = 1; i < nt; ++i) {
+        const size_t lo = n * i / nt;
+        const size_t hi = n * (i + 1) / nt;
+        pool.emplace_back([d, s, lo, hi]() { std::memcpy(d + lo, s + lo, hi - lo); });
+    }
+    std::memcpy(d, s, n / nt);
+    for (auto& th : pool) th.join();
+}
+#if !defined(_WIN32)
+bool pread_all(int fd, void* dst, size_t n, uint64_t off) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pread(fd, p + done, n - done, (off_t) (off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+}
+#endif
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
@@ -342,6 +396,8 @@ void NativeDense::release() {
     packed_keys_.clear();
     layer_bytes_.clear();
     bytes_ = 0;
+    allocated_ = 0;
+    tensor_count_ = 0;
 }
 
 uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
@@ -364,22 +420,65 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
-        std::vector<Pending> pending;
-        std::set<std::string> seen;
+        std::vector<std::unique_ptr<strata::GgufFile>> ggufs;
+        ggufs.reserve(shards.size());
+        struct DensePlan {
+            WeightRef* ref = nullptr;
+            const strata::TensorInfo* tensor = nullptr;
+            size_t shard_idx = 0;
+            int type = 0;
+            uint64_t bytes = 0;
+            bool is_bf16_as_q8 = false;
+            bool do_inplace = false;
+            bool want_packed = false;
+            uint64_t arena_off = 0;
+            uint64_t packed_off = 0;
+            void* dev_ptr = nullptr;
+            void* packed_ptr = nullptr;
+            DevicePtr own_dev;
+            DevicePtr own_packed;
+        };
+        struct HcGgufPlan {
+            WeightRef* ref = nullptr;
+            const strata::TensorInfo* tensor = nullptr;
+            size_t shard_idx = 0;
+            uint64_t bytes = 0;
+            bool f32_inject = false;
+            uint64_t arena_off = 0;
+            void* dev_ptr = nullptr;
+            DevicePtr own_dev;
+        };
+        struct HcPackPlan {
+            std::string name;
+            WeightRef* ref = nullptr;
+            uint64_t nb = 0;
+            uint64_t bytes = 0;
+            bool skipped = false;
+            uint64_t arena_off = 0;
+            void* dev_ptr = nullptr;
+            DevicePtr own_dev;
+        };
+        std::vector<DensePlan> dense_plans;
+        std::vector<HcGgufPlan> hc_gguf_plans;
+        std::vector<HcPackPlan> hc_pack_plans;
+        std::set<std::string> seen, hc_seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0, hc_q8_skipped_bytes = 0, hc_q8_skipped = 0;
         std::vector<uint64_t> per_layer;
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
+
+        // Pass 1: open shards, validate metadata/spans, and collect all tensor plans so we can batch-allocate
+        // one contiguous 256B-aligned VRAM arena (eliminating ~300+ individual cudaMallocs & 2 MiB granule waste).
         for (const auto& path : shards) {
-            strata::GgufFile gguf(path);
+            const size_t shard_idx = ggufs.size();
+            ggufs.push_back(std::make_unique<strata::GgufFile>(path));
+            const strata::GgufFile& gguf = *ggufs.back();
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
             if (gguf.get("general.architecture") && (!number || number->u == 0)) {
-                // splitter may copy general.architecture into every shard (Huihui abliterated re-split)
-                // Validate that the file can be read before selecting the execution backend.
                 err = strata::check_architecture(gguf);
                 if (!err.empty()) return false;
                 have_architecture = true;
@@ -397,13 +496,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense: duplicate split shard number"; return false;
             }
             std::vector<uint64_t> offsets;
+            offsets.reserve(gguf.tensors().size());
             for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
             std::sort(offsets.begin(), offsets.end());
             if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
                 err = "native dense: tensor payload offsets overlap"; return false;
             }
-            // Validate every directory span, including tensors we do not upload:
-            // an ignored tensor must not overlap the native matrix that follows it.
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
                 int block_elements = 0, block_bytes = 0;
@@ -430,7 +528,6 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (next != offsets.end() && bytes > *next - tensor.offset) {
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
-                // the uploads below read these: ask for them now so the reads overlap
                 if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
@@ -447,56 +544,37 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
-                    const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
-                    const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(tensor), n);
-                    void* allocation = nullptr;
-                    auto status = cudaMalloc(&allocation, q8.size());
-                    DevicePtr data(allocation);
-                    if (status == cudaSuccess) status = cudaMemcpy(data.get(), q8.data(), q8.size(), cudaMemcpyHostToDevice);
-                    if (status != cudaSuccess) {
-                        err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
-                    }
+                if (bf16_as_q8_0(tensor, ref)) {
+                    const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
                     max_in = (std::max)(max_in, (int) ref.ne0);
-                    total += q8.size();
-                    allocated += alloc_bytes(q8.size());
-                    std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
-                                 tensor.name.c_str());
-                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+                    total += bytes;
+                    DensePlan dp;
+                    dp.ref = &ref;
+                    dp.tensor = &tensor;
+                    dp.shard_idx = shard_idx;
+                    dp.type = 8;
+                    dp.bytes = bytes;
+                    dp.is_bf16_as_q8 = true;
+                    dense_plans.push_back(std::move(dp));
                     continue;
                 }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
-                // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = strata::kernels::native_mmvq_weight_bytes(
+                const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
                 const bool do_inplace = tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                                         strata::kernels::native_q8_0_inplace_enabled() &&
                                         strata::kernels::native_q8_0_inplace_eligible((int) ref.ne0, (int) ref.ne1);
-                void* allocation = nullptr;
-                auto status = cudaMalloc(&allocation, bytes);
-                DevicePtr data(allocation);
-                if (status == cudaSuccess) {
-                    if (do_inplace) {
-                        std::vector<uint8_t> host(bytes);
-                        strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
-                                                               (int) ref.ne1);
-                        status = cudaMemcpy(data.get(), host.data(), bytes, cudaMemcpyHostToDevice);
-                    } else {
-                        status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
-                    }
-                }
-                if (status != cudaSuccess) {
-                    err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
-                }
+                const bool want_packed = !do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
+                                         strata::kernels::native_q8_0_packed_enabled() &&
+                                         strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1);
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
-                allocated += alloc_bytes(bytes);
                 {
                     const int64_t layer = layer_of(tensor.name);
                     if (layer >= 0) {
@@ -504,30 +582,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         per_layer[(size_t) layer] += bytes;
                     }
                 }
-                // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
-                // copy stays: the prompt path's GEMMs read it).
-                DevicePtr packed;
-                if (!do_inplace && tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
-                    strata::kernels::native_q8_0_packed_enabled() &&
-                    strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
-                    std::vector<uint8_t> host(bytes);
-                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(tensor), host.data(), (int) ref.ne0,
-                                                           (int) ref.ne1);
-                    void* packed_allocation = nullptr;
-                    auto packed_status = cudaMalloc(&packed_allocation, bytes);
-                    packed.reset(packed_allocation);
-                    if (packed_status == cudaSuccess)
-                        packed_status = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
-                    if (packed_status != cudaSuccess) {
-                        err = "native dense packed upload " + tensor.name + ": " + cudaGetErrorString(packed_status);
-                        return false;
-                    }
-                }
-                if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
-                    strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
-                    if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
-                }
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});
+                DensePlan dp;
+                dp.ref = &ref;
+                dp.tensor = &tensor;
+                dp.shard_idx = shard_idx;
+                dp.type = (int) tensor.type;
+                dp.bytes = bytes;
+                dp.do_inplace = do_inplace;
+                dp.want_packed = want_packed;
+                dense_plans.push_back(std::move(dp));
             }
             if (strata::core::manifest::enabled()) {
                 const char* v = std::getenv("STRATA_HC_Q8");
@@ -538,77 +601,363 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             if (hc_q8_env())
                 for (const auto& tensor : gguf.tensors()) {
-                    // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
-                    // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
                     if ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2) continue;
-                    // a trimmed layer split: another stage's layers are never read here, so their rows are not copied (the upload
-                    // loop above and the bf16 pack path below already filter this way; PR #3559, havok2-htwo).
-                    // STRATA_HC_Q8_ALL_STAGES=1 copies them as before.
                     if (hc_q8_stage_local() && (outside(tensor.name) || !in_range(tensor.name))) {
                         hc_q8_skipped_bytes += (uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1];
                         ++hc_q8_skipped;
                         continue;
                     }
                     auto found = table.table_.find(tensor.name);
-                    if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
+                    if (found == table.table_.end() || found->second.hc_q8 != nullptr || !hc_seen.insert(tensor.name).second) continue;
                     auto& ref = found->second;
                     if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
                         err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
                     const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
-                    void* p = nullptr;
-                    std::vector<uint8_t> q8;
-                    if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
-                    if (cudaMalloc(&p, bytes) != cudaSuccess ||
-                        cudaMemcpy(p, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes,
-                                   cudaMemcpyHostToDevice) != cudaSuccess) {
-                        err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
-                    }
-                    ref.hc_q8 = p;
-                    weights_.push_back(p);
                     hc_q8_bytes += bytes;
-                    allocated += alloc_bytes(bytes);
-                    strata::core::manifest::instance().tensors("dense_hc_q8_copy", f32_inject ? "F32->Q8_0" : "Q8_0", 1, bytes);
+                    HcGgufPlan hp;
+                    hp.ref = &ref;
+                    hp.tensor = &tensor;
+                    hp.shard_idx = shard_idx;
+                    hp.bytes = bytes;
+                    hp.f32_inject = f32_inject;
+                    hc_gguf_plans.push_back(std::move(hp));
                 }
         }
+        if (dense_plans.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+
         if (hc_q8_env()) {
-            // a bf16 pack stores no Q8_0 copy: quantize the layers' down / up projections. A row the arena kept
-            // (--keep-canonical, a layer split) is quantized on the GPU from the arena's bf16; a skipped row (the
-            // single-GPU default: add_hc_skip) from the pack file on the host, and has no bf16 copy at all. The
-            // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
-            uint64_t made = 0;
             for (auto& [name, ref] : table.table_) {
-                if (ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
+                if (ref.hc_q8 != nullptr || hc_seen.count(name) || name.rfind("blk.", 0) != 0 || !in_range(name) ||
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;
                 if (skipped && ref.resident) continue;
                 if (ref.ne0 % 32 != 0 || ref.elements != ref.ne0 * ref.ne1 || (!skipped && ref.bytes != (uint64_t) ref.elements * 2)) {
                     err = "native dense (STRATA_HC_Q8): " + name + " is not a bf16 matrix"; return false;
                 }
-                const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
-                void* p = nullptr;
-                if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + name; return false; }
-                weights_.push_back(p);
-                if (skipped) {
-                    std::vector<uint16_t> host;
-                    if (!table.read_bf16_host(name, host, err)) return false;
-                    const std::vector<uint8_t> q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
-                    if (cudaMemcpy(p, q8.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                        err = "native dense (STRATA_HC_Q8) upload " + name; return false;
-                    }
-                } else {
-                    strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) p, (int64_t) nb, nullptr);
-                }
-                ref.hc_q8 = p;
+                const uint64_t nb = (uint64_t) ref.elements / 32;
+                const uint64_t bytes = nb * 34;
                 hc_q8_bytes += bytes;
-                allocated += alloc_bytes(bytes);
-                ++made;
-            }
-            if (made && (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)) {
-                err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
+                HcPackPlan pp;
+                pp.name = name;
+                pp.ref = &ref;
+                pp.nb = nb;
+                pp.bytes = bytes;
+                pp.skipped = skipped;
+                hc_pack_plans.push_back(std::move(pp));
             }
         }
+
+        // Compute contiguous 256B-aligned offsets in a single batched VRAM arena.
+        auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
+        uint64_t arena_bytes = 0;
+        for (auto& dp : dense_plans) {
+            dp.arena_off = arena_bytes;
+            arena_bytes = align256(arena_bytes + dp.bytes);
+            if (dp.want_packed) {
+                dp.packed_off = arena_bytes;
+                arena_bytes = align256(arena_bytes + dp.bytes);
+            }
+        }
+        for (auto& hp : hc_gguf_plans) {
+            hp.arena_off = arena_bytes;
+            arena_bytes = align256(arena_bytes + hp.bytes);
+        }
+        for (auto& pp : hc_pack_plans) {
+            pp.arena_off = arena_bytes;
+            arena_bytes = align256(arena_bytes + pp.bytes);
+        }
+
+        DevicePtr arena_owner;
+        if (arena_bytes > 0) {
+            void* raw_arena = nullptr;
+            if (cudaMalloc(&raw_arena, (size_t) arena_bytes) == cudaSuccess) {
+                arena_owner.reset(raw_arena);
+                allocated = alloc_bytes(arena_bytes);
+                auto* base = static_cast<uint8_t*>(raw_arena);
+                for (auto& dp : dense_plans) {
+                    dp.dev_ptr = base + dp.arena_off;
+                    if (dp.want_packed) dp.packed_ptr = base + dp.packed_off;
+                }
+                for (auto& hp : hc_gguf_plans) hp.dev_ptr = base + hp.arena_off;
+                for (auto& pp : hc_pack_plans) pp.dev_ptr = base + pp.arena_off;
+            } else {
+                // Fallback on fragmented GPUs: allocate each tensor individually as before.
+                (void) cudaGetLastError();
+                for (auto& dp : dense_plans) {
+                    void* p = nullptr;
+                    auto st = cudaMalloc(&p, (size_t) dp.bytes);
+                    if (st != cudaSuccess) { err = "native dense upload " + dp.tensor->name + ": " + cudaGetErrorString(st); return false; }
+                    dp.own_dev.reset(p);
+                    dp.dev_ptr = p;
+                    allocated += alloc_bytes(dp.bytes);
+                    if (dp.want_packed) {
+                        void* pp = nullptr;
+                        auto pst = cudaMalloc(&pp, (size_t) dp.bytes);
+                        if (pst != cudaSuccess) { err = "native dense packed upload " + dp.tensor->name + ": " + cudaGetErrorString(pst); return false; }
+                        dp.own_packed.reset(pp);
+                        dp.packed_ptr = pp;
+                        allocated += alloc_bytes(dp.bytes);
+                    }
+                }
+                for (auto& hp : hc_gguf_plans) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, (size_t) hp.bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) upload " + hp.tensor->name; return false; }
+                    hp.own_dev.reset(p);
+                    hp.dev_ptr = p;
+                    allocated += alloc_bytes(hp.bytes);
+                }
+                for (auto& pp : hc_pack_plans) {
+                    void* p = nullptr;
+                    if (cudaMalloc(&p, (size_t) pp.bytes) != cudaSuccess) { err = "native dense (STRATA_HC_Q8) alloc " + pp.name; return false; }
+                    pp.own_dev.reset(p);
+                    pp.dev_ptr = p;
+                    allocated += alloc_bytes(pp.bytes);
+                }
+            }
+        }
+
+        // Pass 2: double-buffered pinned staging + non-blocking copy stream to saturate PCIe H2D while parallel
+        // CPU memcpy pulls pages out of GGUF mmap / host staging.
+        size_t stage_bytes = 32u << 20;
+        void* stage[2] = {nullptr, nullptr};
+        cudaStream_t copy_stream = nullptr;
+        cudaEvent_t stage_ev[2] = {nullptr, nullptr};
+        bool stage_busy[2] = {false, false};
+        bool async_stage = (cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) == cudaSuccess &&
+                            cudaEventCreateWithFlags(&stage_ev[0], cudaEventDisableTiming) == cudaSuccess &&
+                            cudaEventCreateWithFlags(&stage_ev[1], cudaEventDisableTiming) == cudaSuccess);
+        if (async_stage) {
+            if (cudaHostAlloc(&stage[0], stage_bytes, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&stage[1], stage_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (int b = 0; b < 2; ++b) if (stage[b]) { cudaFreeHost(stage[b]); stage[b] = nullptr; }
+                stage_bytes = 8u << 20;
+                if (cudaHostAlloc(&stage[0], stage_bytes, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaHostAlloc(&stage[1], stage_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (int b = 0; b < 2; ++b) if (stage[b]) { cudaFreeHost(stage[b]); stage[b] = nullptr; }
+                    async_stage = false;
+                }
+            }
+        }
+        struct StageGuard {
+            void* (&stage)[2];
+            cudaStream_t& cs;
+            cudaEvent_t (&ev)[2];
+            ~StageGuard() {
+                if (cs) { (void) cudaStreamSynchronize(cs); cudaStreamDestroy(cs); cs = nullptr; }
+                for (int b = 0; b < 2; ++b) {
+                    if (ev[b]) { cudaEventDestroy(ev[b]); ev[b] = nullptr; }
+                    if (stage[b]) { cudaFreeHost(stage[b]); stage[b] = nullptr; }
+                }
+            }
+        } stage_guard{stage, copy_stream, stage_ev};
+        int cur_buf = 0;
+
+        auto upload_bytes = [&](void* dst_dev, const void* src_host, uint64_t n_bytes, const std::string& label) -> bool {
+            if (n_bytes == 0) return true;
+            if (!async_stage) {
+                const cudaError_t st = cudaMemcpy(dst_dev, src_host, (size_t) n_bytes, cudaMemcpyHostToDevice);
+                if (st != cudaSuccess) { err = label + ": " + cudaGetErrorString(st); return false; }
+                return true;
+            }
+            const auto* s = static_cast<const uint8_t*>(src_host);
+            auto* d = static_cast<uint8_t*>(dst_dev);
+            uint64_t off = 0;
+            while (off < n_bytes) {
+                const size_t chunk = (size_t) (std::min<uint64_t>)(stage_bytes, n_bytes - off);
+                const int b = cur_buf;
+                if (stage_busy[b]) {
+                    const cudaError_t ws = cudaEventSynchronize(stage_ev[b]);
+                    if (ws != cudaSuccess) { err = label + ": " + cudaGetErrorString(ws); return false; }
+                    stage_busy[b] = false;
+                }
+                parallel_memcpy(stage[b], s + off, chunk);
+                const cudaError_t cs = cudaMemcpyAsync(d + off, stage[b], chunk, cudaMemcpyHostToDevice, copy_stream);
+                const cudaError_t es = cs == cudaSuccess ? cudaEventRecord(stage_ev[b], copy_stream) : cs;
+                if (es != cudaSuccess) { err = label + ": " + cudaGetErrorString(es); return false; }
+                stage_busy[b] = true;
+                cur_buf ^= 1;
+                off += chunk;
+            }
+            return true;
+        };
+
+        for (auto& dp : dense_plans) {
+            const strata::GgufFile& gguf = *ggufs[dp.shard_idx];
+            if (dp.is_bf16_as_q8) {
+                const uint64_t n = (uint64_t) dp.ref->ne0 * (uint64_t) dp.ref->ne1;
+                const std::vector<uint8_t> q8 = q8_0_of_bf16((const uint16_t*) gguf.tensor_data(*dp.tensor), n);
+                if (!upload_bytes(dp.dev_ptr, q8.data(), q8.size(), "native dense upload " + dp.tensor->name)) return false;
+                std::fprintf(stderr, "native dense: %s is BF16 in the file: served as Q8_0 like its siblings (#4741)\n",
+                             dp.tensor->name.c_str());
+                continue;
+            }
+            if (dp.do_inplace) {
+                std::vector<uint8_t> host((size_t) dp.bytes);
+                strata::kernels::native_q8_0_pack_host(gguf.tensor_data(*dp.tensor), host.data(), (int) dp.ref->ne0,
+                                                       (int) dp.ref->ne1);
+                if (!upload_bytes(dp.dev_ptr, host.data(), dp.bytes, "native dense upload " + dp.tensor->name)) return false;
+            } else {
+                if (!upload_bytes(dp.dev_ptr, gguf.tensor_data(*dp.tensor), dp.bytes, "native dense upload " + dp.tensor->name)) return false;
+                if (dp.want_packed) {
+                    std::vector<uint8_t> host((size_t) dp.bytes);
+                    strata::kernels::native_q8_0_pack_host(gguf.tensor_data(*dp.tensor), host.data(), (int) dp.ref->ne0,
+                                                           (int) dp.ref->ne1);
+                    if (!upload_bytes(dp.packed_ptr, host.data(), dp.bytes, "native dense packed upload " + dp.tensor->name)) return false;
+                }
+            }
+            if (strata::core::manifest::enabled()) {
+                strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) dp.tensor->type), 1, dp.bytes);
+                if (dp.want_packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, dp.bytes);
+            }
+        }
+
+        for (auto& hp : hc_gguf_plans) {
+            const strata::GgufFile& gguf = *ggufs[hp.shard_idx];
+            if (hp.f32_inject) {
+                const std::vector<uint8_t> q8 = q8_0_of((const float*) gguf.tensor_data(*hp.tensor),
+                                                        (uint64_t) hp.ref->ne0 * (uint64_t) hp.ref->ne1);
+                if (!upload_bytes(hp.dev_ptr, q8.data(), hp.bytes, "native dense (STRATA_HC_Q8) upload " + hp.tensor->name)) return false;
+            } else {
+                if (!upload_bytes(hp.dev_ptr, gguf.tensor_data(*hp.tensor), hp.bytes, "native dense (STRATA_HC_Q8) upload " + hp.tensor->name)) return false;
+            }
+            strata::core::manifest::instance().tensors("dense_hc_q8_copy", hp.f32_inject ? "F32->Q8_0" : "Q8_0", 1, hp.bytes);
+        }
+
+        // Pack-file HC_Q8: open each backing pack file ONCE and quantize all skipped matrices in one 8-thread pool
+        // (eliminates 192 fopen/fclose cycles and 192x8 = 1,536 thread spawns!).
+        if (!hc_pack_plans.empty()) {
+            std::vector<size_t> skipped_idx;
+            std::vector<size_t> resident_idx;
+            uint64_t skipped_total_q8 = 0;
+            for (size_t i = 0; i < hc_pack_plans.size(); ++i) {
+                if (hc_pack_plans[i].skipped) {
+                    skipped_idx.push_back(i);
+                    skipped_total_q8 += hc_pack_plans[i].bytes;
+                } else {
+                    resident_idx.push_back(i);
+                }
+            }
+            if (!skipped_idx.empty()) {
+                std::vector<uint8_t> q8_buf((size_t) skipped_total_q8);
+                std::vector<uint64_t> q8_off(skipped_idx.size(), 0);
+                {
+                    uint64_t at = 0;
+                    for (size_t k = 0; k < skipped_idx.size(); ++k) {
+                        q8_off[k] = at;
+                        at += hc_pack_plans[skipped_idx[k]].bytes;
+                    }
+                }
+#if !defined(_WIN32)
+                std::map<int, int> fds;
+                bool fds_ok = true;
+                for (size_t idx : skipped_idx) {
+                    const int fid = hc_pack_plans[idx].ref->file_id;
+                    if (fds.count(fid)) continue;
+                    const std::string p = table.pack_file_path(fid);
+                    const int fd = p.empty() ? -1 : ::open(p.c_str(), O_RDONLY);
+                    if (fd < 0) { fds_ok = false; break; }
+                    fds[fid] = fd;
+                }
+                struct FdCloser {
+                    std::map<int, int>& m;
+                    ~FdCloser() { for (auto& [k, fd] : m) if (fd >= 0) ::close(fd); }
+                } fd_closer{fds};
+                if (fds_ok) {
+                    std::atomic<size_t> next{0};
+                    std::atomic<bool> failed{false};
+                    std::mutex err_mu;
+                    std::string first_err;
+                    const unsigned nt = (std::min<unsigned>)(8u, (std::min<unsigned>)((unsigned) skipped_idx.size(),
+                                                                                       (std::max)(1u, std::thread::hardware_concurrency())));
+                    auto worker = [&]() {
+                        std::vector<uint16_t> bf16_tmp;
+                        std::vector<uint32_t> f32_tmp;
+                        for (;;) {
+                            const size_t k = next.fetch_add(1);
+                            if (k >= skipped_idx.size() || failed.load(std::memory_order_relaxed)) break;
+                            const HcPackPlan& pp = hc_pack_plans[skipped_idx[k]];
+                            const WeightRef& r = *pp.ref;
+                            const uint64_t elems = (uint64_t) r.elements;
+                            const bool raw16 = r.src_bytes == elems * 2;
+                            if (!raw16 && r.src_bytes != elems * 4) {
+                                std::lock_guard<std::mutex> lk(err_mu);
+                                if (first_err.empty()) first_err = pp.name + ": unexpected source size";
+                                failed.store(true, std::memory_order_release);
+                                break;
+                            }
+                            const int fd = fds[r.file_id];
+                            bf16_tmp.resize((size_t) elems);
+                            if (raw16) {
+                                if (!pread_all(fd, bf16_tmp.data(), (size_t) (elems * 2), r.src_off)) {
+                                    std::lock_guard<std::mutex> lk(err_mu);
+                                    if (first_err.empty()) first_err = pp.name + ": short pread";
+                                    failed.store(true, std::memory_order_release);
+                                    break;
+                                }
+                            } else {
+                                f32_tmp.resize((size_t) elems);
+                                if (!pread_all(fd, f32_tmp.data(), (size_t) (elems * 4), r.src_off)) {
+                                    std::lock_guard<std::mutex> lk(err_mu);
+                                    if (first_err.empty()) first_err = pp.name + ": short pread";
+                                    failed.store(true, std::memory_order_release);
+                                    break;
+                                }
+                                for (uint64_t j = 0; j < elems; ++j) bf16_tmp[(size_t) j] = (uint16_t) (f32_tmp[(size_t) j] >> 16);
+                            }
+                            q8_0_of_bf16_into(bf16_tmp.data(), elems, q8_buf.data() + q8_off[k]);
+                        }
+                    };
+                    std::vector<std::thread> pool;
+                    pool.reserve(nt > 1 ? nt - 1 : 0);
+                    for (unsigned t = 1; t < nt; ++t) pool.emplace_back(worker);
+                    worker();
+                    for (auto& th : pool) th.join();
+                    if (failed.load()) { err = first_err; return false; }
+                } else
+#endif
+                {
+                    // Fallback (Windows or fd open failure): use WeightTable::read_bf16_host sequentially.
+                    for (size_t k = 0; k < skipped_idx.size(); ++k) {
+                        const HcPackPlan& pp = hc_pack_plans[skipped_idx[k]];
+                        std::vector<uint16_t> host;
+                        if (!table.read_bf16_host(pp.name, host, err)) return false;
+                        q8_0_of_bf16_into(host.data(), (uint64_t) host.size(), q8_buf.data() + q8_off[k]);
+                    }
+                }
+                for (size_t k = 0; k < skipped_idx.size(); ++k) {
+                    const HcPackPlan& pp = hc_pack_plans[skipped_idx[k]];
+                    if (!upload_bytes(pp.dev_ptr, q8_buf.data() + q8_off[k], pp.bytes, "native dense (STRATA_HC_Q8) upload " + pp.name))
+                        return false;
+                }
+            }
+            for (size_t idx : resident_idx) {
+                const HcPackPlan& pp = hc_pack_plans[idx];
+                strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) pp.ref->data, (uint8_t*) pp.dev_ptr,
+                                                        (int64_t) pp.nb, copy_stream);
+            }
+            if (!resident_idx.empty() && cudaGetLastError() != cudaSuccess) {
+                err = "native dense (STRATA_HC_Q8): quantizing the projections failed";
+                return false;
+            }
+        }
+
+        if (copy_stream && cudaStreamSynchronize(copy_stream) != cudaSuccess) {
+            err = "native dense: upload stream sync failed";
+            return false;
+        }
+        if (!copy_stream && !hc_pack_plans.empty() && cudaDeviceSynchronize() != cudaSuccess) {
+            err = "native dense (STRATA_HC_Q8): quantizing the projections failed";
+            return false;
+        }
+
+        // Publish HC_Q8 pointers now that uploads/quantizations succeeded.
+        for (auto& hp : hc_gguf_plans) hp.ref->hc_q8 = hp.dev_ptr;
+        for (auto& pp : hc_pack_plans) pp.ref->hc_q8 = pp.dev_ptr;
+
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)
@@ -628,35 +977,46 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
-        if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }        // All checks and allocations finish before publishing any reference.
-        weights_.reserve(pending.size());
+        if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }
+
+        // Transfer ownership of the batched arena (or fallback individual buffers) and publish WeightRefs.
+        if (arena_owner) {
+            weights_.push_back(arena_owner.release());
+        } else {
+            weights_.reserve(weights_.size() + dense_plans.size() + hc_gguf_plans.size() + hc_pack_plans.size());
+            for (auto& dp : dense_plans) {
+                if (dp.own_dev) weights_.push_back(dp.own_dev.release());
+                if (dp.own_packed) weights_.push_back(dp.own_packed.release());
+            }
+            for (auto& hp : hc_gguf_plans) if (hp.own_dev) weights_.push_back(hp.own_dev.release());
+            for (auto& pp : hc_pack_plans) if (pp.own_dev) weights_.push_back(pp.own_dev.release());
+        }
+
         uint64_t packed_bytes = 0, inplace_bytes = 0;
         size_t packed_count = 0, inplace_count = 0;
-        for (auto& item : pending) {
-            item.ref->native_data = item.data.get();
-            item.ref->native_type = item.type;
-            item.ref->native_bytes = item.bytes;
-            item.ref->native_q8_1 = scratch.get();
-            if (item.inplace_packed) {
-                strata::kernels::native_q8_0_packed_register(item.data.get(), item.data.get(), (int) item.ref->ne0,
-                                                             (int) item.ref->ne1);
-                packed_keys_.push_back(item.data.get());
-                inplace_bytes += item.bytes;
+        for (auto& dp : dense_plans) {
+            dp.ref->native_data = dp.dev_ptr;
+            dp.ref->native_type = dp.type;
+            dp.ref->native_bytes = dp.bytes;
+            dp.ref->native_q8_1 = scratch.get();
+            if (dp.do_inplace) {
+                strata::kernels::native_q8_0_packed_register(dp.dev_ptr, dp.dev_ptr, (int) dp.ref->ne0,
+                                                             (int) dp.ref->ne1);
+                packed_keys_.push_back(dp.dev_ptr);
+                inplace_bytes += dp.bytes;
                 ++inplace_count;
-            } else if (item.packed) {
-                strata::kernels::native_q8_0_packed_register(item.data.get(), item.packed.get(), (int) item.ref->ne0,
-                                                             (int) item.ref->ne1);
-                packed_keys_.push_back(item.data.get());
-                packed_bytes += item.bytes;
+            } else if (dp.want_packed) {
+                strata::kernels::native_q8_0_packed_register(dp.dev_ptr, dp.packed_ptr, (int) dp.ref->ne0,
+                                                             (int) dp.ref->ne1);
+                packed_keys_.push_back(dp.dev_ptr);
+                packed_bytes += dp.bytes;
                 ++packed_count;
-                weights_.push_back(item.packed.release());
             }
-            weights_.push_back(item.data.release());
         }
+        tensor_count_ = dense_plans.size();
         if (packed_count)
             std::fprintf(stderr, "native dense: STRATA_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
                          packed_count, packed_bytes / 1048576.0);
