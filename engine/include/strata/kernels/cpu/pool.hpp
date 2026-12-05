@@ -319,9 +319,13 @@ private:
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
+    template <typename T>
+    struct alignas(64) PaddedAtomic {
+        std::atomic<T> v{0};
+    };
     // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
     // say that every worker has left a batch that nobody waits for (the prefetch): wait_parked also waits for these to reach pf_epoch_ (issue #35).
-    std::unique_ptr<std::atomic<uint32_t>[]> wack_;
+    std::unique_ptr<PaddedAtomic<uint32_t>[]> wack_;
     bool pf_acked() const;
     std::atomic<bool> pf_abort_{false};
     std::atomic<int> pf_arrive_{0};
@@ -372,7 +376,7 @@ private:
     // (kIdle, kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
-    std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    std::unique_ptr<PaddedAtomic<int32_t>[]> wstate_;
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index (issue #29)
@@ -448,7 +452,7 @@ private:
     // expert's intermediate (native_quant_h, once: quant 0 -> 1 -> 2); so the workers that finish the gate/up rows early start on the experts that are ready instead of waiting for the slowest
     // task of the phase, and the host does not quantize between the phases.  Every row is computed by the same kernel from the same bytes: the outputs are the two-phase batch's bits.
     // Every gate/up task has a lower index than every down task, a claim hands the indices out in order, and a gate/up task waits for nothing, so a waiting down task always waits for a task that is
-    // running: no deadlock.  Not under the NUMA split (it cuts the phases into slices), not for Q2_0 down rows.
+    // running: no deadlock.  Not under the NUMA split (it cuts the phases into slices); handles Q2_0 down rows as well.
     struct alignas(64) DepExpert {
         std::atomic<int32_t> gu_left{0};
         std::atomic<int32_t> quant{0};

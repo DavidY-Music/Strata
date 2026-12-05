@@ -325,6 +325,140 @@ void dot_q6_K_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
     *s = hsum_float_8(acc);
 }
 
+void dot_iq4_nl_q8_0_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK4_NL == 0);
+    static_assert(QK4_NL == QK8_0, "QK4_NL and QK8_0 must be the same");
+
+    const block_iq4_nl* STRATA_RESTRICT x = (const block_iq4_nl*) vx;
+    const block_q8_0*   STRATA_RESTRICT y = (const block_q8_0*) vy;
+    const int nb = n / QK4_NL;
+
+    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const __m512i abs_values512 = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
+    const __m512i m4b = _mm512_set1_epi8(0x0F);
+    const __m512i bit3 = _mm512_set1_epi8(0x08);
+    const __m512i zero = _mm512_setzero_si512();
+
+    // Low 256 bits = accum1 (even blocks), high 256 bits = accum2 (odd blocks): exact Avx2 FP32 order.
+    __m512 acc512 = _mm512_setzero_ps();
+    int ib = 0;
+    for (; ib + 1 < nb; ib += 2) {
+        if ((ib & 3) == 0) {
+            if (ib + 96 < nb) _mm_prefetch((const char*) &x[ib + 96], _MM_HINT_T0);   // 96 * 18 B = 1728 B ahead
+            if (ib + 48 < nb) _mm_prefetch((const char*) &y[ib + 48], _MM_HINT_T0);   // 48 * 34 B = 1632 B ahead
+        }
+        const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*) x[ib + 0].qs);
+        const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*) x[ib + 1].qs);
+        const __m256i nib_1 = MM256_SET_M128I(_mm_srli_epi16(q4bits_1, 4), q4bits_1);
+        const __m256i nib_2 = MM256_SET_M128I(_mm_srli_epi16(q4bits_2, 4), q4bits_2);
+        const __m512i nib512 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(nib_1), nib_2, 1), m4b);
+        const __m512i ax = _mm512_shuffle_epi8(abs_values512, nib512);
+        const __mmask64 neg = _mm512_testn_epi8_mask(nib512, bit3);
+
+        const __m512i q8b = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[ib + 0].qs)),
+            _mm256_loadu_si256((const __m256i*) y[ib + 1].qs), 1);
+        const __m512i sy = _mm512_mask_sub_epi8(q8b, neg, zero, q8b);
+        const __m512i p32 = _mm512_dpbusd_epi32(zero, ax, sy);
+
+        const __m512 d_pair = _mm512_insertf32x8(
+            _mm512_castps256_ps512(_mm256_set1_ps(h2f(y[ib + 0].d) * h2f(x[ib + 0].d))),
+            _mm256_set1_ps(h2f(y[ib + 1].d) * h2f(x[ib + 1].d)), 1);
+        acc512 = _mm512_fmadd_ps(d_pair, _mm512_cvtepi32_ps(p32), acc512);
+    }
+
+    const __m256 accum1 = _mm512_castps512_ps256(acc512);
+    const __m256 accum2 = _mm512_extractf32x8_ps(acc512, 1);
+    float sumf = hsum_float_8(_mm256_add_ps(accum1, accum2));
+
+    for (; ib < nb; ++ib) {
+        const float d = h2f(y[ib].d) * h2f(x[ib].d);
+        int sumi1 = 0, sumi2 = 0;
+        for (int j = 0; j < QK4_NL / 2; ++j) {
+            sumi1 += y[ib].qs[j + 0] * kvalues_iq4nl[x[ib].qs[j] & 0xf];
+            sumi2 += y[ib].qs[j + QK4_NL / 2] * kvalues_iq4nl[x[ib].qs[j] >> 4];
+        }
+        { float t = d * (float) (sumi1 + sumi2); STRATA_NOFUSE(t); sumf += t; }
+    }
+    *s = sumf;
+}
+
+void dot_iq2_s_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+
+    const block_iq2_s* STRATA_RESTRICT x = (const block_iq2_s*) vx;
+    const block_q8_K*  STRATA_RESTRICT y = (const block_q8_K*) vy;
+    const int nb = n / QK_K;
+
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m128i m1 = _mm_set1_epi8(1);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i shuf0 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm +   0));
+    const __m512i shuf1 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm +  64));
+    const __m512i shuf2 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm + 128));
+    const __m512i shuf3 = _mm512_load_si512((const __m512i*) (kScaleShuffleK4Zmm + 192));
+
+    uint64_t aux64;
+    __m256 accumf = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        if (i + 22 < nb) {   // 22 * 82 B = 1804 B ahead
+            _mm_prefetch((const char*) &x[i + 22], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 22] + 64, _MM_HINT_T0);
+        }
+        if (i + 6 < nb) {    // 6 * 292 B = 1752 B ahead
+            _mm_prefetch((const char*) &y[i + 6], _MM_HINT_T0);
+        }
+        const float d = h2f(x[i].d) * y[i].d;
+        const uint8_t* STRATA_RESTRICT qs = x[i].qs;
+        const uint8_t* STRATA_RESTRICT qh = x[i].qh;
+        const uint8_t* STRATA_RESTRICT signs = x[i].qs + QK_K / 8;
+        const int8_t*  STRATA_RESTRICT q8 = y[i].qs;
+
+        std::memcpy(&aux64, x[i].scales, 8);
+        const __m128i scales8 = _mm_add_epi8(_mm_slli_epi16(_mm_and_si128(_mm_set_epi64x((long long) (aux64 >> 4), (long long) aux64), m4), 1), m1);
+        const __m256i scales16 = _mm256_cvtepi8_epi16(scales8);
+        const __m512i scales512 = _mm512_broadcast_i64x4(scales16);
+
+        __m512i sumi0 = zero;
+        __m512i sumi1 = zero;
+
+#define IQ2S_ZMM_STEP(IB32, SHUF, ACC) do { \
+            const __m512i q8_512 = _mm512_loadu_si512((const __m512i*) (q8 + 32 * (IB32))); \
+            const uint8_t* ps = qs + 4 * (IB32); \
+            const uint32_t h0 = qh[(IB32) + 0]; \
+            const uint32_t h1 = qh[(IB32) + 1]; \
+            const __m256i q2_lo = _mm256_set_epi64x( \
+                (long long) iq2s_grid[ps[3] | ((h0 << 2) & 0x300u)], \
+                (long long) iq2s_grid[ps[2] | ((h0 << 4) & 0x300u)], \
+                (long long) iq2s_grid[ps[1] | ((h0 << 6) & 0x300u)], \
+                (long long) iq2s_grid[ps[0] | ((h0 << 8) & 0x300u)]); \
+            const __m256i q2_hi = _mm256_set_epi64x( \
+                (long long) iq2s_grid[ps[7] | ((h1 << 2) & 0x300u)], \
+                (long long) iq2s_grid[ps[6] | ((h1 << 4) & 0x300u)], \
+                (long long) iq2s_grid[ps[5] | ((h1 << 6) & 0x300u)], \
+                (long long) iq2s_grid[ps[4] | ((h1 << 8) & 0x300u)]); \
+            const __m512i q2_512 = _mm512_inserti64x4(_mm512_castsi256_si512(q2_lo), q2_hi, 1); \
+            uint64_t s64; \
+            std::memcpy(&s64, signs + 4 * (IB32), 8); \
+            const __m512i q8s_512 = _mm512_mask_sub_epi8(q8_512, _cvtu64_mask64(s64), zero, q8_512); \
+            const __m512i p16 = _mm512_maddubs_epi16(q2_512, q8s_512); \
+            const __m512i sc16 = _mm512_shuffle_epi8(scales512, (SHUF)); \
+            (ACC) = _mm512_dpwssd_epi32((ACC), p16, sc16); \
+        } while (0)
+        IQ2S_ZMM_STEP(0, shuf0, sumi0);
+        IQ2S_ZMM_STEP(2, shuf1, sumi1);
+        IQ2S_ZMM_STEP(4, shuf2, sumi0);
+        IQ2S_ZMM_STEP(6, shuf3, sumi1);
+#undef IQ2S_ZMM_STEP
+
+        const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+        const __m256i sum12 = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sum12), accumf);
+    }
+
+    *s = 0.125f * hsum_float_8(accumf);
+}
+
 void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     assert(n % QK_K == 0);
 
@@ -340,9 +474,12 @@ void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
 
     __m256 accum = _mm256_setzero_ps();
     for (int ibl = 0; ibl < nb; ++ibl) {
-        if (ibl + 2 < nb) {
-            _mm_prefetch((const char*) &x[ibl + 2], _MM_HINT_T0);
-            _mm_prefetch((const char*) &y[ibl + 2], _MM_HINT_T0);
+        if (ibl + 12 < nb) {   // 12 * 136 B = 1632 B ahead
+            _mm_prefetch((const char*) &x[ibl + 12], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[ibl + 12] + 64, _MM_HINT_T0);
+        }
+        if (ibl + 6 < nb) {    // 6 * 292 B = 1752 B ahead
+            _mm_prefetch((const char*) &y[ibl + 6], _MM_HINT_T0);
         }
         const uint8_t* STRATA_RESTRICT qs = x[ibl].qs;
         const int8_t*  STRATA_RESTRICT q8 = y[ibl].qs;
@@ -382,6 +519,30 @@ void dot_iq4_xs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RES
     *s = hsum_float_8(accum);
 }
 
+#if defined(__AVX512VPOPCNTDQ__)
+// Decode 16 7-bit even-parity sign indices from 4 uint32 words (128 weights) into two 64-bit sign masks using VPOPCNTDQ.
+static inline void iq3xxs_sign_masks_128(const uint8_t* gas, __mmask64& m0, __mmask64& m1) {
+    const __m512i bcast4 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m512i shift16 = _mm512_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21, 0, 7, 14, 21, 0, 7, 14, 21);
+    const __m512i mask127 = _mm512_set1_epi32(127);
+    const __m512i one32 = _mm512_set1_epi32(1);
+    const __m128i g4 = _mm_loadu_si128((const __m128i*) gas);
+    const __m512i gw = _mm512_permutexvar_epi32(bcast4, _mm512_castsi128_si512(g4));
+    const __m512i si = _mm512_and_si512(_mm512_srlv_epi32(gw, shift16), mask127);
+    const __m512i par = _mm512_slli_epi32(_mm512_and_si512(_mm512_popcnt_epi32(si), one32), 7);
+    const __m128i m16 = _mm512_cvtepi32_epi8(_mm512_or_si512(si, par));
+#if defined(__x86_64__) || defined(_M_X64)
+    m0 = _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(m16));
+    m1 = _cvtu64_mask64((uint64_t) _mm_extract_epi64(m16, 1));
+#else
+    uint64_t mv[2];
+    _mm_storeu_si128((__m128i*) mv, m16);
+    m0 = _cvtu64_mask64(mv[0]);
+    m1 = _cvtu64_mask64(mv[1]);
+#endif
+}
+#endif
+
 void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     assert(n % QK_K == 0);
 
@@ -389,14 +550,22 @@ void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
     const block_q8_K*    STRATA_RESTRICT y = (const block_q8_K*) vy;
     const int nb = n / QK_K;
 
+#if defined(__AVX512VPOPCNTDQ__)
+    const __m512i zero = _mm512_setzero_si512();
+    uint32_t aux32[4];
+#else
     const uint64_t* signs64 = (const uint64_t*) keven_signs_q2xs;
     uint32_t aux32[2];
+#endif
 
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
-            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
+        if (i + 18 < nb) {   // 18 * 98 B = 1764 B ahead
+            _mm_prefetch((const char*) &x[i + 18], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 18] + 64, _MM_HINT_T0);
+        }
+        if (i + 6 < nb) {    // 6 * 292 B = 1752 B ahead
+            _mm_prefetch((const char*) &y[i + 6], _MM_HINT_T0);
         }
         const float d = h2f(x[i].d) * y[i].d;
         const uint8_t* STRATA_RESTRICT q3 = x[i].qs;
@@ -405,6 +574,41 @@ void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
         __m512i sumi0 = _mm512_setzero_si512();
         __m512i sumi1 = _mm512_setzero_si512();
 
+#if defined(__AVX512VPOPCNTDQ__)
+#define IQ3XXS_ZMM_HALF(IB32, SIGN_MASK, A0, A1, ACC) do { \
+            const __m512i q8_512 = _mm512_loadu_si512((const __m512i*) (q8 + 32 * (IB32))); \
+            const uint8_t* p3 = q3 + 8 * (IB32); \
+            const __m256i q2_lo = _mm256_set_epi32( \
+                (int) iq3xxs_grid[p3[ 7]], (int) iq3xxs_grid[p3[ 6]], (int) iq3xxs_grid[p3[ 5]], (int) iq3xxs_grid[p3[ 4]], \
+                (int) iq3xxs_grid[p3[ 3]], (int) iq3xxs_grid[p3[ 2]], (int) iq3xxs_grid[p3[ 1]], (int) iq3xxs_grid[p3[ 0]]); \
+            const __m256i q2_hi = _mm256_set_epi32( \
+                (int) iq3xxs_grid[p3[15]], (int) iq3xxs_grid[p3[14]], (int) iq3xxs_grid[p3[13]], (int) iq3xxs_grid[p3[12]], \
+                (int) iq3xxs_grid[p3[11]], (int) iq3xxs_grid[p3[10]], (int) iq3xxs_grid[p3[ 9]], (int) iq3xxs_grid[p3[ 8]]); \
+            const __m512i q2_512 = _mm512_inserti64x4(_mm512_castsi256_si512(q2_lo), q2_hi, 1); \
+            const __m512i q8s_512 = _mm512_mask_sub_epi8(q8_512, (SIGN_MASK), zero, q8_512); \
+            const __m512i p16 = _mm512_maddubs_epi16(q2_512, q8s_512); \
+            const int16_t s1 = (int16_t) (2 * ((A0) >> 28) + 1); \
+            const int16_t s2 = (int16_t) (2 * ((A1) >> 28) + 1); \
+            const __m512i sc16 = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(s1)), \
+                                                    _mm256_set1_epi16(s2), 1); \
+            (ACC) = _mm512_dpwssd_epi32((ACC), p16, sc16); \
+        } while (0)
+        {
+            __mmask64 m0, m1;
+            iq3xxs_sign_masks_128(gas, m0, m1);
+            std::memcpy(aux32, gas, 16);
+            IQ3XXS_ZMM_HALF(0, m0, aux32[0], aux32[1], sumi0);
+            IQ3XXS_ZMM_HALF(2, m1, aux32[2], aux32[3], sumi1);
+        }
+        {
+            __mmask64 m2, m3;
+            iq3xxs_sign_masks_128(gas + 16, m2, m3);
+            std::memcpy(aux32, gas + 16, 16);
+            IQ3XXS_ZMM_HALF(4, m2, aux32[0], aux32[1], sumi0);
+            IQ3XXS_ZMM_HALF(6, m3, aux32[2], aux32[3], sumi1);
+        }
+#undef IQ3XXS_ZMM_HALF
+#else
 #define IQ3XXS_ZMM_STEP(IB32, ACC) do { \
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (q8 + 32 * (IB32))); \
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (q8 + 32 * (IB32) + 32)); \
@@ -438,6 +642,7 @@ void dot_iq3_xxs_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_RE
         IQ3XXS_ZMM_STEP(4, sumi0);
         IQ3XXS_ZMM_STEP(6, sumi1);
 #undef IQ3XXS_ZMM_STEP
+#endif
 
         const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
         const __m256i sum12 = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
@@ -458,9 +663,12 @@ void dot_iq3_s_q8_K_zmm(int n, float* STRATA_RESTRICT s, const void* STRATA_REST
 
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
-        if (i + 2 < nb) {
-            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
-            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
+        if (i + 16 < nb) {   // 16 * 110 B = 1760 B ahead
+            _mm_prefetch((const char*) &x[i + 16], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x[i + 16] + 64, _MM_HINT_T0);
+        }
+        if (i + 6 < nb) {    // 6 * 292 B = 1752 B ahead
+            _mm_prefetch((const char*) &y[i + 6], _MM_HINT_T0);
         }
         const float d = h2f(x[i].d) * y[i].d;
         const uint8_t* STRATA_RESTRICT qs = x[i].qs;
@@ -1054,10 +1262,11 @@ namespace {
 #define ENTRY_X4(T, ACT, NAME)  {avx512::dot_##NAME##_x4,  Type::T, Type::ACT, Arith::Avx2, Isa::Avx512, "avx512_" #NAME "_x4"}
 const DotKernel kTable[] = {
     ENTRY(Q4_0, Q8_0, q4_0_q8_0), ENTRY(Q4_1, Q8_1, q4_1_q8_1), ENTRY(Q5_0, Q8_0, q5_0_q8_0), ENTRY(Q5_1, Q8_1, q5_1_q8_1),
-    ENTRY_ZMM(Q8_0, Q8_0, q8_0_q8_0), ENTRY(IQ4_NL, Q8_0, iq4_nl_q8_0), ENTRY(MXFP4, Q8_0, mxfp4_q8_0),
+    ENTRY_ZMM(Q8_0, Q8_0, q8_0_q8_0), ENTRY_ZMM(IQ4_NL, Q8_0, iq4_nl_q8_0), ENTRY(MXFP4, Q8_0, mxfp4_q8_0),
     ENTRY(NVFP4, Q8_0, nvfp4_q8_0),
     ENTRY_ZMM(Q4_K, Q8_K, q4_K_q8_K), ENTRY_ZMM(Q5_K, Q8_K, q5_K_q8_K), ENTRY_ZMM(Q6_K, Q8_K, q6_K_q8_K),
-    ENTRY_ZMM(IQ4_XS, Q8_K, iq4_xs_q8_K), ENTRY_ZMM(IQ3_XXS, Q8_K, iq3_xxs_q8_K), ENTRY_ZMM(IQ3_S, Q8_K, iq3_s_q8_K),
+    ENTRY_ZMM(IQ4_XS, Q8_K, iq4_xs_q8_K), ENTRY_ZMM(IQ2_S, Q8_K, iq2_s_q8_K),
+    ENTRY_ZMM(IQ3_XXS, Q8_K, iq3_xxs_q8_K), ENTRY_ZMM(IQ3_S, Q8_K, iq3_s_q8_K),
 };
 const DotX4Kernel kX4Table[] = {
     ENTRY_X4(Q4_0, Q8_0, q4_0_q8_0),

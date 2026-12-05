@@ -825,12 +825,14 @@ inline uint64_t ring_bytes() {
 // prompt path's loan on a native pack (fewer ring slots, the rest kept as cache slots, a larger auto chunk), so a long
 // prompt's experts are read through a different mix of resident and streamed groups and its bits differ from 0.1.39's
 // (RTX 5070, IQ3_XXS, 32K prompt: +14% to +26%; teacher-forced against the FP16 prompt path in the same band).
-// #1454: `bo` shares `emb`'s storage (carve), which frees T * N floats per chunk.  The planner keeps counting them by
-// default, so the auto chunk and the borrowed cache slots (and with them the prompt path's bits) are exactly 0.1.40.3's;
-// STRATA_EMB_REUSE_ACCOUNT=1 lets it use the saved bytes: a larger chunk or more borrowed slots where VRAM is the limit
-// (RTX 3060, IQ3_XXS: chunk 6400 -> 6656, prompt +3.9%), with other rounding in the prompt path.
+// #1454: `bo` shares `emb`'s storage (carve), which frees T * N floats per chunk.  On CUDA this is accounted for by default
+// (STRATA_EMB_REUSE_ACCOUNT=0 restores the over-count); on HIP opt-in via STRATA_EMB_REUSE_ACCOUNT=1.
 inline bool emb_reuse_account() {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
     static const bool on = [] { const char* v = std::getenv("STRATA_EMB_REUSE_ACCOUNT"); return v != nullptr && v[0] == '1'; }();
+#else
+    static const bool on = [] { const char* v = std::getenv("STRATA_EMB_REUSE_ACCOUNT"); return v == nullptr ? true : v[0] != '0'; }();
+#endif
     return on;
 }
 inline bool ring_bytes_on() {
@@ -1977,7 +1979,7 @@ size_t mmq_ids_rows(size_t T) {
     return (size_t) mmq::mmq_ids_table_rows((uint64_t) (T * (size_t) K), (uint64_t) T);
 }
 struct MmqPlan {
-    bool any = false, fallback = true;
+    bool any = false, fallback = true, fused_only_all = false;
     std::vector<char> layer;                   // per layer: MMQ
     std::vector<char> wmma_only;               // per layer: in the MMQ grouping for the WMMA tiles only (pf_wmma: IQ1_M)
     std::vector<char> fo;                      // per layer: no MMQ here but the native fused kernels cover its formats
@@ -2089,12 +2091,14 @@ const MmqPlan& mmq_plan() {
                     mf_note("mmq-grouping, FP16 WMMA tiles", "MMQ has no tile for these formats; STRATA_PF_WMMA=1 computes them on FP16 tensor cores", gt, dt);
                     continue;
                 }
-                p.fallback = true;
+                bool fo_l = false;
                 // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
-                if (on && lay.native && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; }
+                if (on && lay.native && fused::native_supported(gt, dt)) { p.fo[(size_t) l] = 1; p.any = true; fo_l = true; }
 #if defined(STRATA_PF_OWN_ONLY)
-                if (on && !lay.native && fused::enabled()) { p.fo[(size_t) l] = 1; p.any = true; }   // the Strata Q2_0 pack (moe_fused.cu)
+                if (on && !lay.native && fused::enabled()) { p.fo[(size_t) l] = 1; p.any = true; fo_l = true; }   // the Strata Q2_0 pack (moe_fused.cu)
 #endif
+                if (!fo_l) p.fallback = true;
+                else if (mmq::built() || !lay.native) p.fallback = true;
                 if (mf) {
                     const bool fo = p.fo[(size_t) l] != 0;
                     const std::string why = std::string(!mmq::fits(gt, kFF2) ? "no MMQ tile for the gate/up format on every visible GPU" : "no MMQ tile for the down format on every visible GPU") +
@@ -2108,6 +2112,24 @@ const MmqPlan& mmq_plan() {
             p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
             p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
             mf_note("mmq", "an MMQ tile exists for both products on every visible GPU", gt, dt);
+        }
+        // In an MMQ-free build (OWN_ONLY), when every layer is covered by the native fused kernels AND the staged fused entry
+        // covers every chunk below stream_all_min() (no Hadamard folds, no peer, no nibble, staged_fo_on() active), neither MMQ
+        // nor the FP16 fallback ever runs: reclaim dead MMQ (GU/H/Xq/Hq) and FP16 (Xs/Hh) scratch (~1.02 GiB at 6144 tokens).
+        if (!mmq::built() && on && layers > 0 && lay.native && !p.fallback && !pf_wmma()) {
+            bool all_fo_staged = !core::peer_portable() && ws::mode() == 0 && staged_fo_on() && staged_group_gather() &&
+                                 staged_group_entry_on() && share_keeps_own_kernels(1) &&
+                                 MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch;
+#if STRATA_EXPERT_NIBBLE_BUILT
+            if (strata::core::nibble::config().on) all_fo_staged = false;
+#endif
+            if (const char* fs = std::getenv("STRATA_DBG_FORCE_SLOW_LAYER"); fs && fs[0] == '1') all_fo_staged = false;
+            for (int64_t l = 0; all_fo_staged && l < layers; ++l) {
+                const auto& f = lay.fmt[(size_t) l];
+                if (!p.fo[(size_t) l] || f.had_gu || f.had_d) all_fo_staged = false;
+            }
+            if (all_fo_staged) p.fused_only_all = true;
+            else p.fallback = true;
         }
         if (mf) {
             if (!on) {
@@ -2273,13 +2295,17 @@ int64_t group_cap_rows(size_t T, int64_t n_expert) {
 size_t bounds_ints(int64_t n_expert) {
     return (size_t) (2 * (n_expert + n_expert / MMQ_GROUP + 2)) + (pf_group_scratch() ? (size_t) (3 * n_expert + 64) : 0);
 }
-// STRATA_PF_HC_REGION=1 (opt-in): the hyper-connection read's scratch (xn16, lo, lo16, gated and the BF16x2 low halves) in the
+// STRATA_PF_HC_REGION: the hyper-connection read's scratch (xn16, lo, lo16, gated and the BF16x2 low halves) in the
 // region the attention half and the MoE half share, as a fourth set: a half's read is done with it before that half's
 // set is written, and the fused write at a half's end (gr_write_norm_rs: the next half's xn16) runs after the half's last
 // region reader on the same stream.  The same kernels on the same values: the same bits.  ~63 KB a token outside the
-// region less (the region already holds more than this set).
+// region less (the region already holds more than this set).  On by default on CUDA when unset (STRATA_PF_HC_REGION=0 off).
 bool pf_hc_region() {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
     static const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v != nullptr && std::atoi(v) != 0; }();
+#else
+    static const bool on = [] { const char* v = std::getenv("STRATA_PF_HC_REGION"); return v == nullptr ? true : std::atoi(v) != 0; }();
+#endif
     return on && !gr_unfused();
 }
 uint64_t hc_set_bytes(size_t T, bool f16_io) {
@@ -2361,6 +2387,13 @@ struct MoeBufs { size_t gu, h, xq, hq; };
 // `tail` (>= 0, fused only): the MMQ rows a chunk below the floor may bring, in tokens (a lent layout sized for its
 // segment's own last chunk, loan_rules.hpp); -1: stream_all_min() - 1, as the start-up layout.
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
+    if (mmq_plan().fused_only_all) {
+        const size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
+        return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4,
+                std::max<size_t>((fused::act_bytes((int64_t) (T * K), kFF) + 3) / 4, h_p1a),
+                fused::act_bytes((int64_t) T, N),
+                0};
+    }
     if (!fused && pf_group_scratch()) {   // GU, H, Hq: one group's rows (Xq keeps every row: gate/up reads the layer's)
         const size_t gc = (size_t) group_cap_rows(T, n_expert);
         return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) gc, kFF)};
@@ -2391,7 +2424,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, int64_t tail = -1
     if (mp.any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
-        a.take<uint8_t>(mb.hq, ok);
+        if (mb.hq > 0) a.take<uint8_t>(mb.hq, ok);
         a.take<float>(T * K, ok); a.take<float>(T * K, ok); a.take<float>(MMQ_GROUP * 4, ok);
         a.take<float>(T * K, ok);
         // APR: the rotated copy of `mixed` for the MMQ path (carve's m.Xr) - it must be counted here too, or the MoE
@@ -2885,7 +2918,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.H_bytes = mb.h * sizeof(float);
-            m.Hq = c.take<uint8_t>(mb.hq, ok);
+            m.Hq = mb.hq > 0 ? c.take<uint8_t>(mb.hq, ok) : nullptr;
             m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
             m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
             m.row_sd = c.take<float>(T * K, ok);
@@ -3023,11 +3056,11 @@ int64_t Prefill::chunk() const { return impl_->T; }
 int64_t Prefill::layout_tail() const { return impl_->tail_req; }
 int64_t Prefill::tail_room() const {
     const Impl& m = *impl_;
-    if (!m.fused_bufs) return std::numeric_limits<int64_t>::max();   // MMQ-sized buffers: any chunk the layout has
+    if (!m.fused_bufs || mmq_plan().fused_only_all) return std::numeric_limits<int64_t>::max();   // MMQ-sized or fused-only buffers: any chunk the layout has
     const int64_t d = std::max<int64_t>(stream_all_min() - 1, 0);
     return m.tail_req >= 0 ? std::min(m.tail_req, d) : d;
 }
-bool Prefill::tail_matters(int64_t chunk, bool src) { return chunk > 0 && fused_layout((size_t) chunk, src); }
+bool Prefill::tail_matters(int64_t chunk, bool src) { return chunk > 0 && fused_layout((size_t) chunk, src) && !mmq_plan().fused_only_all; }
 
 void Prefill::set_ring_room_active(bool on) {
     ring_room_active_ = on;
@@ -6648,7 +6681,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool i8_peer_ok = on_peer.empty()
                                                     ? (!m.pp || (m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr))
                                                     : (m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr);
-                        if (lay.native && strata::kernels::i8_order_allows(fused_l, fz_staged) && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) && i8_peer_ok &&
+                        if (lay.native && !mmq_plan().fused_only_all && strata::kernels::i8_order_allows(fused_l, fz_staged) && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) && i8_peer_ok &&
                             m.group_cap == 0 && (!m.fused_bufs || !stream_all) && !lay.fmt[(size_t) l].tail_off && ws::mode() == 0 &&
                             !(m.cache && mmq_plan().direct[(size_t) l]) && i8_group_env && (!order.empty() || !order_peer.empty()) &&
                             (!strata::kernels::native_expert_i8_floor_gated() || strata::kernels::i8_chunk_default_allows(-1, true, true, (int64_t) T, stream_all_min())) &&   // the P100 class rule: from the stream floor up the unset default is the FP16 path (i8_expert_rule.hpp)
@@ -6885,6 +6918,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else if (i8_l) {
                             // (the int8 kernels read the tokens' q8_1 rows through src_dev: no per-row copy at all)
                         } else {
+                            if (!m.Xs || !m.Hh) {
+                                err = "prefill: FP16 fallback buffers (Xs/Hh) were not allocated for layer " + std::to_string(l) +
+                                      " (set STRATA_PF_STAGED_FO=0 if FP16 fallback is needed)";
+                                return false;
+                            }
                             gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
                             // APR: Hadamard-folded gate/up take H (s * x); Xs is this layer's private gathered copy
                             // (rotated in fp16 storage, fp32 arithmetic: see the down projection's note below)
@@ -7742,6 +7780,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     return true;
                                 }
                             }
+                            if (!m.Xs || !m.Hh) {
+                                err = "prefill: FP16 fallback buffers (Xs/Hh) were not allocated for layer " + std::to_string(l) +
+                                      " (set STRATA_PF_STAGED_FO=0 if FP16 fallback is needed)";
+                                return false;
+                            }
                             const int q = (int) (j % DQ);
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
@@ -7940,7 +7983,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // (fused: GU and H hold the grouping tables and int8 rows, not floats)
                         // (the CPU's rows, the last rows_cpu of GU and H, are never written by the GPU: not checked)
                         const int64_t gpu_rows = T * K - rows_cpu;
-                        const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, T * K * N),
+                        const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 || mmq_plan().fused_only_all ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, T * K * N),
                                       bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);
                         const int64_t bh = m.H && !fused_l && !fz_staged_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
                         static int64_t reported = -1;
@@ -8597,11 +8640,15 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     const MmqPlan& mp = mmq_plan();
     if ((int64_t) mp.layer.size() < g.n_layers) { why = "the expert plan has fewer layers than the model"; return 0; }
-    // each layer's experts on MMQ, or (port, 2026-10-24) on run_impl's FP16 path; the buffers each one needs
-    int64_t n_mmq = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) n_mmq += mp.layer[(size_t) l] ? 1 : 0;
+    // each layer's experts on fused kernels (lm_fused_layer), MMQ, or (port, 2026-10-24) on run_impl's FP16 path; the buffers each one needs
+    int64_t n_mmq = 0, n_fp16 = 0, n_fz = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (lm_fused_layer(l, m.group_cap > 0)) ++n_fz;
+        else if (mp.layer[(size_t) l]) ++n_mmq;
+        else ++n_fp16;
+    }
     if (n_mmq > 0 && (!m.grp_gu || !m.grp_d || !m.Xq || !m.H || !m.Hq)) { why = "the MMQ buffers are missing"; return 0; }
-    if (n_mmq < g.n_layers) {
+    if (n_fp16 > 0) {
         bool dq_ok = true;
         for (int i = 0; i < DQ; ++i) dq_ok = dq_ok && m.dq_gu[i] && m.dq_d[i];
         if (!m.Xs || !m.Hh || !dq_ok) { why = "the FP16 expert path's buffers are missing"; return 0; }
@@ -8618,8 +8665,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
             if (f.tail_off || mmq::fp4_activations(f.gu_type)) { why = "an NVFP4 layer"; return 0; }
         }
     }
-    if (m.fused_bufs) { why = "the fused expert layout"; return 0; }
-    if (!m.GU || !m.Dm || (n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
+    if (m.fused_bufs && (n_mmq > 0 || n_fp16 > 0)) { why = "the fused expert layout"; return 0; }
+    if (!m.GU || !m.Dm || (n_fz > 0 && !m.H) || (n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)
     if (n < min_s) { why = "a short prompt"; return 0; }

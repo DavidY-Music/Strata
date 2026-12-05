@@ -31,6 +31,13 @@
 #include <vector>
 
 namespace strata::kernels::cpu {
+
+#if defined(__x86_64__) || defined(_M_X64)
+void iq4nl512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
+                        float* const* out, int r0, int r1);
+void q8k_quant_avx512(const float* x, void* vy, int64_t k);
+#endif
+
 namespace {
 
 using namespace pq;   // Tr, traits(), row_size_of(), blck_size_of(), flavour_*(), layer_init(), kTQ8_0 ... (pool_quant.hpp)
@@ -239,6 +246,46 @@ bool q50_512_ok() {
     return ok;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+bool iq4nl512_ok() {
+    static const bool ok = [] {
+        const Tr tr = traits(kTIq4nl);
+        const Tr t8 = traits(kTQ8_0);
+        if (!cpu_vnni_ok() || !tr.has_dot() || !t8.has_from_float()) return false;
+        uint32_t seed = 42424u;
+        auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        for (const int n : {64, 96, 160, 640}) {
+            constexpr int rows = 16, nt = 3;
+            const size_t rb = row_size_of(kTIq4nl, (int64_t) n), nb = (size_t) n / 32, bb = rb / nb;
+            std::vector<uint8_t> w((size_t) rows * rb);
+            for (auto& b : w) b = (uint8_t) rnd();
+            for (int r = 0; r < rows; ++r)
+                for (size_t k = 0; k < nb; ++k) { uint8_t* d = &w[(size_t) r * rb + k * bb]; d[0] = 0x66; d[1] = 0x2e; }
+            std::vector<std::vector<uint8_t>> act(nt, std::vector<uint8_t>(row_size_of(kTQ8_0, (int64_t) n)));
+            const void* hp[nt];
+            for (int t = 0; t < nt; ++t) {
+                std::vector<float> x((size_t) n);
+                for (auto& v : x) v = ((float) (rnd() % 2001) - 1000.f) * 0.001f;
+                t8.from_float(x.data(), act[(size_t) t].data(), n);
+                hp[t] = act[(size_t) t].data();
+            }
+            std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
+            float* gp[nt];
+            for (int t = 0; t < nt; ++t) gp[t] = &got[(size_t) t * rows];
+            iq4nl512_down_rows(w.data(), rb, n, hp, nt, gp, 0, rows);
+            for (int r = 0; r < rows; ++r)
+                for (int t = 0; t < nt; ++t) tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, hp[t]);
+            if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "strata: the 512-bit IQ4_NL down rows differ from this build's dot (n=%d): not used\n", n);
+                return false;
+            }
+        }
+        return true;
+    }();
+    return ok;
+}
+#endif
+
 void init_once() {
     static std::once_flag once;
     std::call_once(once, [] { layer_init(); });
@@ -248,7 +295,7 @@ void init_once() {
 int row_pf_setting() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_ROW_PF");
-        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 0;
+        return e != nullptr && e[0] != '\0' ? std::atoi(e) : (cpu_avx512_ok() ? 2048 : 0);
     }();
     return v;
 }
@@ -417,6 +464,14 @@ namespace {
 // and layer on the host before the pool can start; q8k_quant_avx2 writes the same bytes.  cpu_avx2_ok() too:
 // iq_avx2.cpp is compiled for AVX2 (an AVX-only CPU, or STRATA_FORCE_ISA=avx, keeps ggml's).  STRATA_NO_Q8K_AVX2=1:
 // ggml's on any CPU.
+#if defined(__x86_64__) || defined(_M_X64)
+// 512-bit byte-exact Q8_K quantizer (iq_avx512.cpp): matches quantize_row_q8_K_ref (and q8k_quant_parity) on every case
+// including NaN inputs and untouched bsums on all-zero blocks, ahead of q8k_avx2 when AVX-512 is present.
+bool q8k_avx512(int type) {
+    static const bool on = cpu_vnni_ok() && std::getenv("STRATA_NO_Q8K_AVX2") == nullptr;
+    return on && type == (int) kTQ8_K;
+}
+#endif
 bool q8k_avx2(int type) {
     static const bool on = cpu_avx2_ok() && std::getenv("STRATA_NO_Q8K_AVX2") == nullptr;
     return on && type == (int) kTQ8_K;
@@ -519,6 +574,9 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (q8k_avx512(f.gu_act)) { q8k_quant_avx512(x, dst, f.n_embd); return; }
+#endif
     if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
     if (q8k_avx1(f.gu_act)) { q8k_quant_avx1(x, dst, f.n_embd); return; }
     traits(f.gu_act).from_float(x, dst, f.n_embd);
@@ -532,6 +590,9 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+#if defined(__x86_64__) || defined(_M_X64)
+    if (q8k_avx512(f.d_act)) { q8k_quant_avx512(h, dst, f.n_ff); return; }
+#endif
     if (q8k_avx2(f.d_act)) { q8k_quant_avx2(h, dst, f.n_ff); return; }
     if (q8k_avx1(f.d_act)) { q8k_quant_avx1(h, dst, f.n_ff); return; }
     traits(f.d_act).from_float(h, dst, f.n_ff);
@@ -826,6 +887,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
     if (cpu_avx2_ok() && nt >= mt_min && f.d_type == 20 && iq4nl_mt) {   // #152: the same rule as the gate/up rows
+#if defined(__x86_64__) || defined(_M_X64)
+        static const bool iq4nl_512 = cpu_vnni_ok() && std::getenv("STRATA_NO_IQ512") == nullptr;
+        if (iq4nl_512 && (Arithmetic == NativeArithmetic::Default || mt_min <= 1 || (flavour_avx2() && iq4nl512_ok()))) {
+            iq4nl512_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+#endif
         if (Arithmetic == NativeArithmetic::Default || mt_min <= 1) {
             iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
             return;

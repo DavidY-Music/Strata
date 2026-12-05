@@ -30,10 +30,23 @@
 namespace strata::kernels::cpu {
 namespace {
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
-inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
-inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
-inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+#if defined(_MSC_VER)
+#define STRATA_FORCEINLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define STRATA_FORCEINLINE inline __attribute__((always_inline))
+#else
+#define STRATA_FORCEINLINE inline
+#endif
+
+STRATA_FORCEINLINE float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
+STRATA_FORCEINLINE uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+STRATA_FORCEINLINE uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
+STRATA_FORCEINLINE uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+#if defined(_MSC_VER)
+STRATA_FORCEINLINE int ctz32(unsigned v) { unsigned long i; _BitScanForward(&i, v); return (int) i; }
+#else
+STRATA_FORCEINLINE int ctz32(unsigned v) { return __builtin_ctz(v); }
+#endif
 
 // E-2: the IQ3 grids by one AVX-512 gather (the same words, the same results) - measured 3-5% SLOWER than the scalar
 // lookups on a Ryzen 5 7600 (Zen 4 gathers are microcoded), so opt-in: STRATA_IQ_GATHER=1
@@ -44,7 +57,7 @@ const bool gather = [] {
     return v != nullptr && v[0] != '\0' ? std::atoi(v) != 0 : cpu_gather_fast();
 }();
 // the grid lookups by one 64-bit gather of eight entries (IQ2_XXS / IQ2_XS / IQ2_S): `idx` = eight 32-bit indices
-inline __m512i gather64(__m256i idx, const void* grid) { return _mm512_i32gather_epi64(idx, grid, 8); }
+STRATA_FORCEINLINE __m512i gather64(__m256i idx, const void* grid) { return _mm512_i32gather_epi64(idx, grid, 8); }
 // E-2: software prefetch distance in bytes (STRATA_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
 // (the rows are read at ~30 GB/s by 6 cores, near what DDR5 with 4 KB pages gives: the pool is memory-bound)
 const int prefetch_ahead = [] {
@@ -53,12 +66,25 @@ const int prefetch_ahead = [] {
 }();
 
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)
-inline __m512i scales4(int s0, int s1, int s2, int s3) {
+STRATA_FORCEINLINE __m512i scales4(int s0, int s1, int s2, int s3) {
     const __m512i idx = _mm512_set_epi16(3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
                                          0, 0, 0, 0, 0, 0, 0, 0);
     const uint64_t packed = (uint64_t) (uint16_t) s0 | ((uint64_t) (uint16_t) s1 << 16) |
                             ((uint64_t) (uint16_t) s2 << 32) | ((uint64_t) (uint16_t) s3 << 48);
     return _mm512_permutexvar_epi16(idx, _mm512_set1_epi64((long long) packed));
+}
+
+// The sign masks of IQ2_XXS / IQ2_XS / IQ3_XXS come from a 7-bit index whose 8th bit is the parity of the other seven (ksigns_iq2xs[i] =
+// i | parity(i) << 7).  The table needs a load and a few shifts and ors a group of eight values; popcount does it for all eight groups
+// of 64 values in one vector: measured on Zen 5, one-token IQ2_XXS rows 33 -> 45-50 GB/s (16 threads, DRAM-sized), cache-resident 16.8 -> 13.4 ns a block.
+// (AVX512_VPOPCNTDQ + VL: Zen 4, Zen 5, Ice Lake and later; iq512x_supported() asks for it.)
+STRATA_FORCEINLINE __mmask64 sign_mask_from_idx(__m256i si) {
+    const __m256i par = _mm256_slli_epi32(_mm256_and_si256(_mm256_popcnt_epi32(si), _mm256_set1_epi32(1)), 7);
+    return _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(_mm256_cvtepi32_epi8(_mm256_or_si256(si, par))));
+}
+STRATA_FORCEINLINE __m256i sign_idx_xxs(uint32_t lo4, uint32_t hi4) {   // four 7-bit fields of each of two words -> eight dwords
+    const __m256i w = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi32((int) lo4)), _mm_set1_epi32((int) hi4), 1);
+    return _mm256_and_si256(_mm256_srlv_epi32(w, _mm256_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21)), _mm256_set1_epi32(127));
 }
 
 // ---- per format: 64 values (chunk j of a 256-value block) -> grid magnitudes, sign mask, scales
@@ -67,14 +93,18 @@ template <int TY> struct Fmt;
 template <> struct Fmt<16> {   // IQ2_XXS: d, qs[32] u16
     static constexpr int bytes = 66;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t a0 = u32(q), a1 = u32(q + 4), b0 = u32(q + 8), b1 = u32(q + 12);
-        g = gather ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
-                   : _mm512_set_epi64((long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
-                             (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
-                             (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
-                             (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
+        if constexpr (Gather) {
+            g = gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid);
+        } else {
+            g = _mm512_set_epi64((long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
+                                 (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
+                                 (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
+                                 (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
+        }
         const uint64_t s = (uint64_t) ksigns_iq2xs[a1 & 127] | ((uint64_t) ksigns_iq2xs[(a1 >> 7) & 127] << 8) |
                            ((uint64_t) ksigns_iq2xs[(a1 >> 14) & 127] << 16) | ((uint64_t) ksigns_iq2xs[(a1 >> 21) & 127] << 24) |
                            ((uint64_t) ksigns_iq2xs[b1 & 127] << 32) | ((uint64_t) ksigns_iq2xs[(b1 >> 7) & 127] << 40) |
@@ -88,15 +118,19 @@ template <> struct Fmt<16> {   // IQ2_XXS: d, qs[32] u16
 template <> struct Fmt<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bit sign index), scales[8]
     static constexpr int bytes = 74;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         uint16_t v[8];
         std::memcpy(v, q, 16);
-        g = gather ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
-                   : _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
-                             (long long) iq2xs_grid[v[5] & 511], (long long) iq2xs_grid[v[4] & 511],
-                             (long long) iq2xs_grid[v[3] & 511], (long long) iq2xs_grid[v[2] & 511],
-                             (long long) iq2xs_grid[v[1] & 511], (long long) iq2xs_grid[v[0] & 511]);
+        if constexpr (Gather) {
+            g = gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid);
+        } else {
+            g = _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
+                                 (long long) iq2xs_grid[v[5] & 511], (long long) iq2xs_grid[v[4] & 511],
+                                 (long long) iq2xs_grid[v[3] & 511], (long long) iq2xs_grid[v[2] & 511],
+                                 (long long) iq2xs_grid[v[1] & 511], (long long) iq2xs_grid[v[0] & 511]);
+        }
         uint64_t s = 0;
         for (int l = 0; l < 8; ++l) s |= (uint64_t) ksigns_iq2xs[v[l] >> 9] << (8 * l);
         m = _cvtu64_mask64(s);
@@ -108,18 +142,20 @@ template <> struct Fmt<17> {   // IQ2_XS: d, qs[32] u16 (9-bit grid index + 7-bi
 template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* qs = b + 2 + 8 * j;
         const uint8_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        if (gather) {   // the 10-bit indices: the byte plus two high bits from qh (h0 for lanes 0-3, h1 for 4-7), one 64-bit gather
+        if constexpr (Gather) {   // the 10-bit indices: the byte plus two high bits from qh (h0 for lanes 0-3, h1 for 4-7), one 64-bit gather
             const __m256i hi = _mm256_and_si256(_mm256_sllv_epi32(_mm256_setr_epi32(h0, h0, h0, h0, h1, h1, h1, h1),
                                                                    _mm256_setr_epi32(8, 6, 4, 2, 8, 6, 4, 2)), _mm256_set1_epi32(0x300));
             g = gather64(_mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs)), hi), iq2s_grid);
-        } else
-        g = _mm512_set_epi64((long long) iq2s_grid[qs[7] | ((h1 << 2) & 0x300)], (long long) iq2s_grid[qs[6] | ((h1 << 4) & 0x300)],
-                             (long long) iq2s_grid[qs[5] | ((h1 << 6) & 0x300)], (long long) iq2s_grid[qs[4] | ((h1 << 8) & 0x300)],
-                             (long long) iq2s_grid[qs[3] | ((h0 << 2) & 0x300)], (long long) iq2s_grid[qs[2] | ((h0 << 4) & 0x300)],
-                             (long long) iq2s_grid[qs[1] | ((h0 << 6) & 0x300)], (long long) iq2s_grid[qs[0] | ((h0 << 8) & 0x300)]);
+        } else {
+            g = _mm512_set_epi64((long long) iq2s_grid[qs[7] | ((h1 << 2) & 0x300)], (long long) iq2s_grid[qs[6] | ((h1 << 4) & 0x300)],
+                                 (long long) iq2s_grid[qs[5] | ((h1 << 6) & 0x300)], (long long) iq2s_grid[qs[4] | ((h1 << 8) & 0x300)],
+                                 (long long) iq2s_grid[qs[3] | ((h0 << 2) & 0x300)], (long long) iq2s_grid[qs[2] | ((h0 << 4) & 0x300)],
+                                 (long long) iq2s_grid[qs[1] | ((h0 << 6) & 0x300)], (long long) iq2s_grid[qs[0] | ((h0 << 8) & 0x300)]);
+        }
         m = _cvtu64_mask64(u64(b + 2 + 32 + 8 * j));
         const uint8_t s0 = b[74 + 2 * j], s1 = b[74 + 2 * j + 1];
         sc = scales4(2 * (s0 & 15) + 1, 2 * (s0 >> 4) + 1, 2 * (s1 & 15) + 1, 2 * (s1 >> 4) + 1);
@@ -129,20 +165,20 @@ template <> struct Fmt<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes
 template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         // E-2: one gather of the 16 grid words (the scalar lookups assembled with set_epi32 cost ~30 uops)
-        g = gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
-                   : _mm512_set_epi32((int) iq3xxs_grid[q[15]], (int) iq3xxs_grid[q[14]], (int) iq3xxs_grid[q[13]], (int) iq3xxs_grid[q[12]],
-                             (int) iq3xxs_grid[q[11]], (int) iq3xxs_grid[q[10]], (int) iq3xxs_grid[q[9]], (int) iq3xxs_grid[q[8]],
-                             (int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
-                             (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
+        if constexpr (Gather) {
+            g = _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4);
+        } else {
+            g = _mm512_set_epi32((int) iq3xxs_grid[q[15]], (int) iq3xxs_grid[q[14]], (int) iq3xxs_grid[q[13]], (int) iq3xxs_grid[q[12]],
+                                 (int) iq3xxs_grid[q[11]], (int) iq3xxs_grid[q[10]], (int) iq3xxs_grid[q[9]], (int) iq3xxs_grid[q[8]],
+                                 (int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
+                                 (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
+        }
         const uint32_t a = u32(b + 2 + 64 + 8 * j), c = u32(b + 2 + 64 + 8 * j + 4);
-        const uint64_t s = (uint64_t) ksigns_iq2xs[a & 127] | ((uint64_t) ksigns_iq2xs[(a >> 7) & 127] << 8) |
-                           ((uint64_t) ksigns_iq2xs[(a >> 14) & 127] << 16) | ((uint64_t) ksigns_iq2xs[(a >> 21) & 127] << 24) |
-                           ((uint64_t) ksigns_iq2xs[c & 127] << 32) | ((uint64_t) ksigns_iq2xs[(c >> 7) & 127] << 40) |
-                           ((uint64_t) ksigns_iq2xs[(c >> 14) & 127] << 48) | ((uint64_t) ksigns_iq2xs[(c >> 21) & 127] << 56);
-        m = _cvtu64_mask64(s);
+        m = sign_mask_from_idx(sign_idx_xxs(a, c));
         const int sa = 2 * (int) (a >> 28) + 1, sb = 2 * (int) (c >> 28) + 1;
         sc = scales4(sa, sa, sb, sb);
     }
@@ -151,19 +187,20 @@ template <> struct Fmt<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-
 template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t h0 = b[66 + 2 * j], h1 = b[66 + 2 * j + 1];
-        if (gather) {   // E-2: the 9-bit indices (the high bit from qh under a mask), one gather
+        if constexpr (Gather) {   // E-2: the 9-bit indices (the high bit from qh under a mask), one gather
             __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q));
             idx = _mm512_mask_add_epi32(idx, (__mmask16) (h0 | (h1 << 8)), idx, _mm512_set1_epi32(256));
             g = _mm512_i32gather_epi32(idx, iq3s_grid, 4);
         } else {
 #define G3(k, h, kk) (int) iq3s_grid[q[k] | (((h >> kk) & 1) << 8)]
-        g = _mm512_set_epi32(G3(15, h1, 7), G3(14, h1, 6), G3(13, h1, 5), G3(12, h1, 4),
-                             G3(11, h1, 3), G3(10, h1, 2), G3(9, h1, 1), G3(8, h1, 0),
-                             G3(7, h0, 7), G3(6, h0, 6), G3(5, h0, 5), G3(4, h0, 4),
-                             G3(3, h0, 3), G3(2, h0, 2), G3(1, h0, 1), G3(0, h0, 0));
+            g = _mm512_set_epi32(G3(15, h1, 7), G3(14, h1, 6), G3(13, h1, 5), G3(12, h1, 4),
+                                 G3(11, h1, 3), G3(10, h1, 2), G3(9, h1, 1), G3(8, h1, 0),
+                                 G3(7, h0, 7), G3(6, h0, 6), G3(5, h0, 5), G3(4, h0, 4),
+                                 G3(3, h0, 3), G3(2, h0, 2), G3(1, h0, 1), G3(0, h0, 0));
 #undef G3
         }
         m = _cvtu64_mask64(u64(b + 74 + 8 * j));
@@ -180,7 +217,8 @@ template <> struct Fmt<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
 template <> struct Fmt<23> {
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const __m128i b0 = _mm_loadu_si128((const __m128i*) (b + 8 + 32 * j));
         const __m128i b1 = _mm_loadu_si128((const __m128i*) (b + 24 + 32 * j));
         const __m128i m4 = _mm_set1_epi8(0x0f);
@@ -203,8 +241,8 @@ template <bool Singleton> struct RowAccumulator;
 template <> struct RowAccumulator<false> { using Type = __m512; };
 template <> struct RowAccumulator<true> { using Type = __m256; };
 
-template <int TY, int NT, bool Singleton = false>
-inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+template <int TY, int NT, bool Singleton = false, bool Gather = false>
+STRATA_FORCEINLINE void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     // Decode weights once for the group; select the accumulation order at compile time.
     using Acc = typename RowAccumulator<Singleton>::Type;
     Acc accf[NT];
@@ -227,7 +265,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         for (int j = 0; j < 4; ++j) {
             __m512i g, sc;
             __mmask64 m;
-            Fmt<TY>::decode(blk, j, g, m, sc);
+            Fmt<TY>::template decode<Gather>(blk, j, g, m, sc);
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
@@ -262,7 +300,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     }
 }
 
-template <int TY, int NT, bool Singleton = false>
+template <int TY, int NT, bool Singleton = false, bool Gather = false>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
     const block_q8_K* y[NT];
@@ -270,109 +308,108 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const int nb = n / QK_K;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT, Singleton>(blob + (size_t) r * gu_row, nb, y, g);
-        row_dot<TY, NT, Singleton>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+        row_dot<TY, NT, Singleton, Gather>(blob + (size_t) r * gu_row, nb, y, g);
+        row_dot<TY, NT, Singleton, Gather>(blob + up_off + (size_t) r * gu_row, nb, y, u);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
 }
 
-template <int TY, int NT>
+template <int TY, int NT, bool Gather = false>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+        row_dot<TY, NT, false, Gather>(w + (size_t) r * row_bytes, n / QK_K, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+    }
+}
+
+template <int TY, bool Singleton, bool Gather>
+void gu_rows_nt_g(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                  float* const* ff, int r0, int r1) {
+    switch (nt) {
+        case 1: gu_rows<TY, 1, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 2: gu_rows<TY, 2, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 3: gu_rows<TY, 3, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 4: gu_rows<TY, 4, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 5: gu_rows<TY, 5, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 6: gu_rows<TY, 6, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 7: gu_rows<TY, 7, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: gu_rows<TY, 8, Singleton, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
     }
 }
 
 template <int TY, bool Singleton = false>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
+    if constexpr (TY == 23) {
+        gu_rows_nt_g<TY, Singleton, false>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+    } else if (gather) {
+        gu_rows_nt_g<TY, Singleton, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+    } else {
+        gu_rows_nt_g<TY, Singleton, false>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+    }
+}
+
+template <int TY, bool Gather>
+void dot_rows_nt_g(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
+                   int r1) {
     switch (nt) {
-        case 1: gu_rows<TY, 1, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_rows<TY, 2, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_rows<TY, 3, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_rows<TY, 4, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 5: gu_rows<TY, 5, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 6: gu_rows<TY, 6, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 7: gu_rows<TY, 7, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 1: dot_rows<TY, 1, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 2: dot_rows<TY, 2, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 3: dot_rows<TY, 3, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 4: dot_rows<TY, 4, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        default: for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            dot_rows_nt_g<TY, Gather>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
+        }
     }
 }
 
 template <int TY>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
-    switch (nt) {
-        case 1: dot_rows<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        default: for (int t0 = 0; t0 < nt; t0 += 4) {
-            const int k = nt - t0 < 4 ? nt - t0 : 4;
-            dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
-        }
-    }
-}
-
-
-// The sign masks of IQ2_XXS / IQ2_XS / IQ3_XXS come from a 7-bit index whose 8th bit is the parity of the other seven (ksigns_iq2xs[i] =
-// i | parity(i) << 7).  The table needs a load and a few shifts and ors a group of eight values; popcount does it for all eight groups
-// of 64 values in one vector: measured on Zen 5, one-token IQ2_XXS rows 33 -> 45-50 GB/s (16 threads, DRAM-sized), cache-resident 16.8 -> 13.4 ns a block.
-// (AVX512_VPOPCNTDQ + VL: Zen 4, Zen 5, Ice Lake and later; iq512x_supported() asks for it.)
-inline __mmask64 sign_mask_from_idx(__m256i si) {
-    const __m256i par = _mm256_slli_epi32(_mm256_and_si256(_mm256_popcnt_epi32(si), _mm256_set1_epi32(1)), 7);
-    return _cvtu64_mask64((uint64_t) _mm_cvtsi128_si64(_mm256_cvtepi32_epi8(_mm256_or_si256(si, par))));
-}
-inline __m256i sign_idx_xxs(uint32_t lo4, uint32_t hi4) {   // four 7-bit fields of each of two words -> eight dwords
-    const __m256i w = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi32((int) lo4)), _mm_set1_epi32((int) hi4), 1);
-    return _mm256_and_si256(_mm256_srlv_epi32(w, _mm256_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21)), _mm256_set1_epi32(127));
+    if (gather) dot_rows_nt_g<TY, true>(nt, w, row_bytes, n, act, out, r0, r1);
+    else        dot_rows_nt_g<TY, false>(nt, w, row_bytes, n, act, out, r0, r1);
 }
 
 template <int TY> struct FmtX : Fmt<TY> {};
 template <> struct FmtX<16> : Fmt<16> {
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         const uint32_t a0 = u32(q), a1 = u32(q + 4), b0 = u32(q + 8), b1 = u32(q + 12);
-        g = gather ? gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid)
-                   : _mm512_set_epi64((long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
-                             (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
-                             (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
-                             (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
+        if constexpr (Gather) {
+            g = gather64(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) ((uint64_t) a0 | ((uint64_t) b0 << 32)))), iq2xxs_grid);
+        } else {
+            g = _mm512_set_epi64((long long) iq2xxs_grid[b0 >> 24], (long long) iq2xxs_grid[(b0 >> 16) & 255],
+                                 (long long) iq2xxs_grid[(b0 >> 8) & 255], (long long) iq2xxs_grid[b0 & 255],
+                                 (long long) iq2xxs_grid[a0 >> 24], (long long) iq2xxs_grid[(a0 >> 16) & 255],
+                                 (long long) iq2xxs_grid[(a0 >> 8) & 255], (long long) iq2xxs_grid[a0 & 255]);
+        }
         m = sign_mask_from_idx(sign_idx_xxs(a1, b1));
         const int sa = 2 * (int) (a1 >> 28) + 1, sb = 2 * (int) (b1 >> 28) + 1;
         sc = scales4(sa, sa, sb, sb);
     }
 };
 template <> struct FmtX<17> : Fmt<17> {
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
+    template <bool Gather>
+    static STRATA_FORCEINLINE void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
         const uint8_t* q = b + 2 + 16 * j;
         uint16_t v[8];
         std::memcpy(v, q, 16);
-        g = gather ? gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid)
-                   : _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
-                             (long long) iq2xs_grid[v[5] & 511], (long long) iq2xs_grid[v[4] & 511],
-                             (long long) iq2xs_grid[v[3] & 511], (long long) iq2xs_grid[v[2] & 511],
-                             (long long) iq2xs_grid[v[1] & 511], (long long) iq2xs_grid[v[0] & 511]);
+        if constexpr (Gather) {
+            g = gather64(_mm256_and_si256(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), _mm256_set1_epi32(511)), iq2xs_grid);
+        } else {
+            g = _mm512_set_epi64((long long) iq2xs_grid[v[7] & 511], (long long) iq2xs_grid[v[6] & 511],
+                                 (long long) iq2xs_grid[v[5] & 511], (long long) iq2xs_grid[v[4] & 511],
+                                 (long long) iq2xs_grid[v[3] & 511], (long long) iq2xs_grid[v[2] & 511],
+                                 (long long) iq2xs_grid[v[1] & 511], (long long) iq2xs_grid[v[0] & 511]);
+        }
         m = sign_mask_from_idx(_mm256_srli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) q)), 9));
         const uint8_t s0 = b[66 + 2 * j], s1 = b[66 + 2 * j + 1];
         sc = scales4(2 * (s0 & 15) + 1, 2 * (s0 >> 4) + 1, 2 * (s1 & 15) + 1, 2 * (s1 >> 4) + 1);
-    }
-};
-template <> struct FmtX<18> : Fmt<18> {
-    static inline void decode(const uint8_t* b, int j, __m512i& g, __mmask64& m, __m512i& sc) {
-        const uint8_t* q = b + 2 + 16 * j;
-        g = gather ? _mm512_i32gather_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) q)), iq3xxs_grid, 4)
-                   : _mm512_set_epi32((int) iq3xxs_grid[q[15]], (int) iq3xxs_grid[q[14]], (int) iq3xxs_grid[q[13]], (int) iq3xxs_grid[q[12]],
-                             (int) iq3xxs_grid[q[11]], (int) iq3xxs_grid[q[10]], (int) iq3xxs_grid[q[9]], (int) iq3xxs_grid[q[8]],
-                             (int) iq3xxs_grid[q[7]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[4]],
-                             (int) iq3xxs_grid[q[3]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[0]]);
-        const uint32_t a = u32(b + 2 + 64 + 8 * j), c = u32(b + 2 + 64 + 8 * j + 4);
-        m = sign_mask_from_idx(sign_idx_xxs(a, c));
-        const int sa = 2 * (int) (a >> 28) + 1, sb = 2 * (int) (c >> 28) + 1;
-        sc = scales4(sa, sa, sb, sb);
     }
 };
 
@@ -380,17 +417,17 @@ template <> struct FmtX<18> : Fmt<18> {
 // token's row is ggml-cpu's vec_dot bit for bit at any number of tokens: the integer sums of a block fold to ggml's eight lanes
 // (low half = the even 32-value chunk, high half = the odd one), the block scale is f16(d) * y.d, eight float lanes accumulate
 // across blocks, and K * ggml's hsum comes last.  vpdpwssd is the madd and the add in one.
-inline __m256i fold256(__m512i a) { return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1)); }
+STRATA_FORCEINLINE __m256i fold256(__m512i a) { return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1)); }
 
-inline float hsum8_ggml(__m256 x) {
+STRATA_FORCEINLINE float hsum8_ggml(__m256 x) {
     __m128 s = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
     s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     s = _mm_add_ss(s, _mm_movehdup_ps(s));
     return _mm_cvtss_f32(s);
 }
 
-template <int TY, int NT>
-inline void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+template <int TY, int NT, bool Gather>
+STRATA_FORCEINLINE void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
@@ -406,7 +443,7 @@ inline void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* 
         for (int j = 0; j < 4; ++j) {
             __m512i g, sc;
             __mmask64 m;
-            FmtX<TY>::decode(blk, j, g, m, sc);
+            FmtX<TY>::template decode<Gather>(blk, j, g, m, sc);
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
@@ -420,13 +457,13 @@ inline void row_dot_x(const uint8_t* row, int nblocks, const block_q8_K* const* 
     for (int t = 0; t < NT; ++t) res[t] = FmtX<TY>::K * hsum8_ggml(accf[t]);
 }
 
-template <int TY, int NT>
+template <int TY, int NT, bool Gather>
 void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_x<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
+        row_dot_x<TY, NT, Gather>(w + (size_t) r * row_bytes, n / QK_K, y, res);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
@@ -434,7 +471,7 @@ void dot_rows_x(const uint8_t* w, size_t row_bytes, int n, const void* const* ac
 // many tokens an expert (the prompt): signed int8 weights decoded once per block, activations as u8 (q8 + 128, once a call),
 // sum(w * q) = sum(w * (q + 128)) - 128 * sum(w) with the second sum once a weight block; tokens in tiles of 16 and rows in
 // groups of 8 so the tile's slice of a block and the group's accumulators stay in L1 (the AVX2 form's layout)
-template <int TY>
+template <int TY, bool Gather>
 void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
     constexpr int kTile = 16, kRows = 8;
     const int nb = n / QK_K;
@@ -469,7 +506,7 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
                     for (int j = 0; j < 4; ++j) {
                         __m512i g, s;
                         __mmask64 m;
-                        FmtX<TY>::decode(blk, j, g, m, s);
+                        FmtX<TY>::template decode<Gather>(blk, j, g, m, s);
                         w8[j] = _mm512_mask_sub_epi8(g, m, zero, g);
                         sc[j] = s;
                         corr = _mm512_dpwssd_epi32(corr, _mm512_maddubs_epi16(one8, w8[j]), s);
@@ -494,16 +531,27 @@ void dot_rows_wide(const uint8_t* w, size_t row_bytes, int n, const void* const*
     }
 }
 
+template <int TY, bool Gather>
+void dot_rows_x_nt_g(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+    switch (nt) {
+        case 1: dot_rows_x<TY, 1, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 2: dot_rows_x<TY, 2, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 3: dot_rows_x<TY, 3, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 4: dot_rows_x<TY, 4, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 5: dot_rows_x<TY, 5, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        case 6: dot_rows_x<TY, 6, Gather>(w, row_bytes, n, act, out, r0, r1); break;
+        default: dot_rows_wide<TY, Gather>(w, row_bytes, n, act, nt, out, r0, r1); break;
+    }
+}
+
 template <int TY>
 void dot_rows_x_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: dot_rows_x<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows_x<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows_x<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows_x<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        case 5: dot_rows_x<TY, 5>(w, row_bytes, n, act, out, r0, r1); break;
-        case 6: dot_rows_x<TY, 6>(w, row_bytes, n, act, out, r0, r1); break;
-        default: dot_rows_wide<TY>(w, row_bytes, n, act, nt, out, r0, r1); break;
+    if constexpr (TY == 23) {
+        dot_rows_x_nt_g<TY, false>(nt, w, row_bytes, n, act, out, r0, r1);
+    } else if (gather) {
+        dot_rows_x_nt_g<TY, true>(nt, w, row_bytes, n, act, out, r0, r1);
+    } else {
+        dot_rows_x_nt_g<TY, false>(nt, w, row_bytes, n, act, out, r0, r1);
     }
 }
 
@@ -692,7 +740,7 @@ void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void
 // rounding only.  The sign masks of IQ2_XXS / IQ2_XS / IQ3_XXS come from VPOPCNTDQ (FmtX).
 namespace {
 
-template <int TY, int NT>
+template <int TY, int NT, bool Gather>
 void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
@@ -717,8 +765,8 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
             for (int j = 0; j < 4; ++j) {
                 __m512i gg, gs, ug, us;
                 __mmask64 gm, um;
-                FmtX<TY>::decode(gb, j, gg, gm, gs);
-                FmtX<TY>::decode(ub, j, ug, um, us);
+                FmtX<TY>::template decode<Gather>(gb, j, gg, gm, gs);
+                FmtX<TY>::template decode<Gather>(ub, j, ug, um, us);
                 for (int t = 0; t < NT; ++t) {
                     const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                     ig[t] = _mm512_dpwssd_epi32(ig[t], _mm512_maddubs_epi16(gg, _mm512_mask_sub_epi8(yv, gm, zero, yv)), gs);
@@ -739,19 +787,27 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
     }
 }
 
-template <int TY>
-void gu_fused_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
+template <int TY, bool Gather>
+void gu_fused_nt_g(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
     switch (nt) {
-        case 1: gu_fused<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_fused<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_fused<TY, 3>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_fused<TY, 4>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 1: gu_fused<TY, 1, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 2: gu_fused<TY, 2, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 3: gu_fused<TY, 3, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 4: gu_fused<TY, 4, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 5: gu_fused<TY, 5, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 6: gu_fused<TY, 6, Gather>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default:
-            for (int t0 = 0; t0 < nt; t0 += 4) {
-                const int k = nt - t0 < 4 ? nt - t0 : 4;
-                gu_fused_nt<TY>(k, blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
+            for (int t0 = 0; t0 < nt; t0 += 6) {
+                const int k = nt - t0 < 6 ? nt - t0 : 6;
+                gu_fused_nt_g<TY, Gather>(k, blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1);
             }
     }
+}
+
+template <int TY>
+void gu_fused_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
+    if (gather) gu_fused_nt_g<TY, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+    else        gu_fused_nt_g<TY, false>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
 }
 
 }  // namespace
@@ -853,6 +909,144 @@ void qd_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* c
 
 void q50_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) {
     qd_rows_nt(nt, w, row_bytes, n, hq, out, r0, r1);
+}
+
+// ---- IQ4_NL (20) down rows in 512-bit ZMM VNNI lanes: two 32-value blocks per vector, decoded once for NT=1..6 tokens.
+// Preserves ggml-cpu's exact AVX2 FP32 reduction order (even blocks in accum1, odd blocks in accum2, then hsum(accum1+accum2),
+// plus unfused scalar tail for odd block counts), so every token's row is bit-for-bit identical to dot_iq4_nl_q8_0.
+namespace {
+
+static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+template <int NT>
+void iq4nl512_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out, int r0, int r1) {
+    constexpr size_t kBlk = sizeof(block_iq4_nl);
+    const int nb = n / QK4_NL;
+    const int pf = prefetch_ahead;
+    const uint8_t* const end = w + (size_t) r1 * row_bytes;
+    const __m512i abs_lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
+    const __m512i m4b = _mm512_set1_epi8(0x0F);
+    const __m512i bit3 = _mm512_set1_epi8(0x08);
+    const __m512i zero = _mm512_setzero_si512();
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * row_bytes;
+        __m512 acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_ps();
+        int ib = 0;
+        for (; ib + 1 < nb; ib += 2) {
+            const uint8_t* b0 = row + (size_t) ib * kBlk;
+            if (pf > 0 && (ib & 3) == 0 && (size_t) (end - b0) > (size_t) pf) {
+                _mm_prefetch((const char*) (b0 + (size_t) pf), _MM_HINT_T0);
+            }
+            const __m128i q4_0 = _mm_loadu_si128((const __m128i*) (b0 + 2));
+            const __m128i q4_1 = _mm_loadu_si128((const __m128i*) (b0 + kBlk + 2));
+            const __m256i nib0 = _mm256_inserti128_si256(_mm256_castsi128_si256(q4_0), _mm_srli_epi16(q4_0, 4), 1);
+            const __m256i nib1 = _mm256_inserti128_si256(_mm256_castsi128_si256(q4_1), _mm_srli_epi16(q4_1, 4), 1);
+            const __m512i nib = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(nib0), nib1, 1), m4b);
+            const __m512i aw = _mm512_shuffle_epi8(abs_lut, nib);
+            const __mmask64 neg = _mm512_testn_epi8_mask(nib, bit3);
+            const float d0 = h2f(u16(b0));
+            const float d1 = h2f(u16(b0 + kBlk));
+            for (int t = 0; t < NT; ++t) {
+                const __m512i yv = pair_q8_0(&y[t][ib], &y[t][ib + 1]);
+                const __m512i sy = _mm512_mask_sub_epi8(yv, neg, zero, yv);
+                const __m512i p = _mm512_dpbusd_epi32(zero, aw, sy);
+                const __m512 d_pair = _mm512_insertf32x8(
+                    _mm512_castps256_ps512(_mm256_set1_ps(h2f(y[t][ib].d) * d0)),
+                    _mm256_set1_ps(h2f(y[t][ib + 1].d) * d1), 1);
+                acc[t] = _mm512_fmadd_ps(d_pair, _mm512_cvtepi32_ps(p), acc[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const __m256 lo = _mm512_castps512_ps256(acc[t]);
+            const __m256 hi = _mm512_extractf32x8_ps(acc[t], 1);
+            float sumf = hsum8_ggml(_mm256_add_ps(lo, hi));
+            if (ib < nb) {
+                const uint8_t* b0 = row + (size_t) ib * kBlk;
+                const float d = h2f(y[t][ib].d) * h2f(u16(b0));
+                int sumi1 = 0, sumi2 = 0;
+                const uint8_t* qs = b0 + 2;
+                const int8_t* yq = y[t][ib].qs;
+                for (int j = 0; j < QK4_NL / 2; ++j) {
+                    sumi1 += yq[j] * kvalues_iq4nl[qs[j] & 0x0f];
+                    sumi2 += yq[j + QK4_NL / 2] * kvalues_iq4nl[qs[j] >> 4];
+                }
+                float prod = d * (float) (sumi1 + sumi2);
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+                __asm__("" : "+x"(prod));
+#endif
+                sumf += prod;
+            }
+            out[t][r] = sumf;
+        }
+    }
+}
+
+}  // namespace
+
+void iq4nl512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+    const block_q8_0* y[6];
+    for (int t0 = 0; t0 < nt; t0 += 6) {
+        const int k = nt - t0 < 6 ? nt - t0 : 6;
+        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
+        switch (k) {
+            case 1: iq4nl512_rows<1>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 2: iq4nl512_rows<2>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 3: iq4nl512_rows<3>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 4: iq4nl512_rows<4>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 5: iq4nl512_rows<5>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            default: iq4nl512_rows<6>(w, row_bytes, n, y, out + t0, r0, r1); break;
+        }
+    }
+}
+
+// Byte-exact AVX-512 Q8_K activation quantizer matching quantize_row_q8_K_ref (and q8k_quant_parity):
+// skips NaNs via vmaxps(abs(v), vmax), leaves bsums unwritten on all-zero blocks, and keeps iscale*x unfused before adding magic.
+void q8k_quant_avx512(const float* x, void* vy, int64_t k) {
+    block_q8_K* y = (block_q8_K*) vy;
+    const int64_t nb = k / QK_K;
+    const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
+    const __m512 magic = _mm512_set1_ps(12582912.0f);
+    const __m512i low_mask = _mm512_set1_epi32(0x007fffff);
+    const __m512i bias = _mm512_set1_epi32(0x00400000);
+    const __m512i cap = _mm512_set1_epi32(127);
+    for (int64_t i = 0; i < nb; ++i, x += QK_K) {
+        __m512 v[16];
+        __m512 vmax = _mm512_setzero_ps();
+        for (int j = 0; j < 16; ++j) {
+            v[j] = _mm512_loadu_ps(x + 16 * j);
+            vmax = _mm512_max_ps(_mm512_and_ps(v[j], absm), vmax);   // vmax second: NaN in v[j] returns vmax
+        }
+        const float amax = _mm512_reduce_max_ps(vmax);
+        if (amax == 0.0f) {
+            y[i].d = 0.0f;
+            std::memset(y[i].qs, 0, QK_K);   // leave bsums unwritten, matching quantize_row_q8_K_ref
+            continue;
+        }
+        const __m512 vamax = _mm512_set1_ps(amax);
+        float mx = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const __mmask16 m = _mm512_cmp_ps_mask(_mm512_and_ps(v[j], absm), vamax, _CMP_EQ_OQ);
+            if (m) {
+                mx = x[16 * j + ctz32((unsigned) m)];
+                break;
+            }
+        }
+        const float iscale = -127.0f / mx;
+        const __m512 viscale = _mm512_set1_ps(iscale);
+        for (int j = 0; j < 16; ++j) {
+            __m512 p = _mm512_mul_ps(viscale, v[j]);
+#if defined(__GNUC__) || defined(__clang__)
+            __asm__("" : "+v"(p));
+#endif
+            const __m512 t = _mm512_add_ps(p, magic);
+            const __m512i q = _mm512_min_epi32(_mm512_sub_epi32(_mm512_and_si512(_mm512_castps_si512(t), low_mask), bias), cap);
+            const __m128i q8 = _mm512_cvtepi32_epi8(q);
+            _mm_storeu_si128((__m128i*) (y[i].qs + 16 * j), q8);
+            y[i].bsums[j] = (int16_t) _mm512_reduce_add_epi32(_mm512_cvtepi8_epi32(q8));
+        }
+        y[i].d = 1.0f / iscale;
+    }
 }
 
 }  // namespace strata::kernels::cpu

@@ -567,7 +567,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -647,7 +647,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -677,7 +677,28 @@ bool PleTable::collect(float* out2560, std::string& err) {
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    const uint8_t* const data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    const size_t rb = impl_->rb;
+    uint64_t valid_rows = 0;
+    for (int h = 0; h < PLE_N_HEADS; ++h) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (data != nullptr && h + 4 < PLE_N_HEADS && impl_->rows[h + 4] < n_rows) {
+            const uint8_t* pf = data + (size_t) impl_->rows[h + 4] * rb;
+            __builtin_prefetch(pf, 0, 0);
+            if (rb > 64) __builtin_prefetch(pf + 64, 0, 0);
+        }
+#endif
+        const uint32_t row = impl_->rows[h];
+        float* dst = out2560 + (size_t) h * PLE_HEAD_DIM;
+        if (data == nullptr || row >= n_rows) {
+            std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            continue;
+        }
+        impl_->decode(data + (size_t) row * rb, dst);
+        ++valid_rows;
+    }
+    impl_->bytes_read += valid_rows * (uint64_t) rb;
     return true;
 }
 
@@ -740,8 +761,9 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
+    const bool in_ram = impl_->locked || impl_->faulted;
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || in_ram) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -768,7 +790,6 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
@@ -830,13 +851,49 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
         return true;
     }
+    const uint8_t* const data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    const size_t rb = impl_->rb;
+    uint64_t valid_rows = 0;
+    auto decode_range = [&](size_t a, size_t b) {
+        if (data == nullptr) {
+            std::memset(out + a * PLE_HEAD_DIM, 0, (b - a) * (size_t) PLE_HEAD_DIM * sizeof(float));
+            return;
+        }
+        for (size_t i = a; i < b; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + 4 < b && rows[i + 4] < n_rows) {
+                const uint8_t* pf = data + (size_t) rows[i + 4] * rb;
+                __builtin_prefetch(pf, 0, 0);
+                if (rb > 64) __builtin_prefetch(pf + 64, 0, 0);
+            }
+#endif
+            const uint32_t row = rows[i];
+            float* dst = out + i * PLE_HEAD_DIM;
+            if (row >= n_rows) {
+                std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                continue;
+            }
+            impl_->decode(data + (size_t) row * rb, dst);
+            ++valid_rows;
+        }
+    };
+    if (in_ram) {
+        // --ple-io ram already faulted/locked every page into RAM: skip madvise(MADV_WILLNEED) syscalls
+        // and decode all rows directly under the already-held impl_->mu lock.
+        decode_range(0, n);
+        strata::core::progress_beat();
+        impl_->bytes_read += valid_rows * (uint64_t) rb;
+        return true;
+    }
     hint(0, std::min(n, kWin));
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
         const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+        decode_range(w, e);
         strata::core::progress_beat();   // #4682, #3952: a window of demand faults that came back is progress for the serve watchdog
     }
+    impl_->bytes_read += valid_rows * (uint64_t) rb;
     return true;
 }
 
@@ -905,7 +962,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -921,7 +978,28 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
     // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
     // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
+    const uint8_t* const data = impl_->data;
+    const uint64_t n_rows = impl_->n_rows;
+    const size_t rb = impl_->rb;
+    uint64_t valid_rows = 0;
+    for (int h = 0; h < PLE_N_HEADS; ++h) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (data != nullptr && h + 4 < PLE_N_HEADS && rows16[h + 4] < n_rows) {
+            const uint8_t* pf = data + (size_t) rows16[h + 4] * rb;
+            __builtin_prefetch(pf, 0, 0);
+            if (rb > 64) __builtin_prefetch(pf + 64, 0, 0);
+        }
+#endif
+        const uint32_t row = rows16[h];
+        float* dst = out2560 + (size_t) h * PLE_HEAD_DIM;
+        if (data == nullptr || row >= n_rows) {
+            std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            continue;
+        }
+        impl_->decode(data + (size_t) row * rb, dst);
+        ++valid_rows;
+    }
+    impl_->bytes_read += valid_rows * (uint64_t) rb;
 }
 
 }  // namespace strata::kernels

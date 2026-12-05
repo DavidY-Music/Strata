@@ -113,7 +113,7 @@ inline __m128i unpack_round(const __m512i words, const __m512i shift, const __m5
                           (int16_t) (2 * R + 1), (int16_t) (2 * R + 1)),
         _mm512_castsi512_si256(words));                                  // the 16 source words
     const __m512i codes_d = _mm512_and_si512(                            // 16 codes, shifted their bit
-        _mm512_srlv_epi32(_mm512_cvtepu16_epi32(src), shift), _mm512_set1_epi8(3));
+        _mm512_srlv_epi32(_mm512_cvtepu16_epi32(src), shift), three);
     return _mm512_cvtepi32_epi8(codes_d);                                // 16 dwords -> 16 bytes (VL truncate)
 }
 
@@ -130,9 +130,10 @@ inline __m512i unpack64_q2_0_sw(const uint8_t* codes) {
         unpack_round<3>(words, shift, three), 3);
 }
 
-inline __m512i unpack64_q2_0(const uint8_t* codes) {
-    static const bool vbmi = cpu_vbmi_ok();          // VPMULTISHIFTQB, or the substitute (bit-shifting) one here
-    return vbmi ? unpack64_q2_0_ms(codes) : unpack64_q2_0_sw(codes);
+template <bool Vbmi>
+inline __m512i unpack64_q2_0_t(const uint8_t* codes) {
+    if constexpr (Vbmi) return unpack64_q2_0_ms(codes);
+    else return unpack64_q2_0_sw(codes);
 }
 
 /// STRATA_CPU_YMM=1 keeps the 256-bit rows (whose unpack keeps the multishift): a machine with VNNI but no VBMI
@@ -150,7 +151,8 @@ inline void scales8(const uint8_t* wscales, const ActQ& a, int b0, int nb, __m51
     p = _mm512_mul_ps(dd, _mm512_maskz_loadu_ps(m16, a.scale + 2 * b0));
 }
 
-inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
+template <bool Vbmi>
+inline float row_dot_z_t(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
     __m512 acc = _mm512_setzero_ps(), corr = _mm512_setzero_ps();
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
     for (int b0 = 0; b0 < nblocks; b0 += 8) {
@@ -161,7 +163,7 @@ inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& 
         corr = _mm512_fmadd_ps(dd, _mm512_maskz_loadu_ps(m16, a.hx + 2 * b0), corr);
         for (int i = 0; i < nb; ++i) {
             const int b = b0 + i;
-            const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), unpack64_q2_0(codes + b * 16),
+            const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), unpack64_q2_0_t<Vbmi>(codes + b * 16),
                                                     _mm512_load_si512((const void*) (a.q + b * QK)));
             const __m512 sv = _mm512_permutexvar_ps(_mm512_add_epi32(base, _mm512_set1_epi32(2 * i)), p);
             acc = _mm512_fmadd_ps(sv, _mm512_cvtepi32_ps(dot), acc);
@@ -170,9 +172,14 @@ inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& 
     return _mm512_reduce_add_ps(acc) - _mm512_reduce_add_ps(corr);
 }
 
-template<int NT>
-inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
-                            float* res) {
+inline float row_dot_z(const uint8_t* codes, const uint8_t* scales, const ActQ& a, int nblocks) {
+    static const bool vbmi = cpu_vbmi_ok();
+    return vbmi ? row_dot_z_t<true>(codes, scales, a, nblocks) : row_dot_z_t<false>(codes, scales, a, nblocks);
+}
+
+template <int NT, bool Vbmi>
+inline void row_dot_multi_z_t(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
+                              float* res) {
     __m512 acc[NT], corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
@@ -187,7 +194,7 @@ inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const A
         }
         for (int i = 0; i < nb; ++i) {
             const int b = b0 + i;
-            const __m512i w = unpack64_q2_0(codes + b * 16);
+            const __m512i w = unpack64_q2_0_t<Vbmi>(codes + b * 16);
             const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
             for (int t = 0; t < NT; ++t) {
                 const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
@@ -197,6 +204,14 @@ inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const A
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
+}
+
+template <int NT>
+inline void row_dot_multi_z(const uint8_t* codes, const uint8_t* scales, const ActQ* const* a, int nblocks,
+                            float* res) {
+    static const bool vbmi = cpu_vbmi_ok();
+    if (vbmi) row_dot_multi_z_t<NT, true>(codes, scales, a, nblocks, res);
+    else      row_dot_multi_z_t<NT, false>(codes, scales, a, nblocks, res);
 }
 
 /// One weight row against a quantized activation.
@@ -463,17 +478,24 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
 // 64 weights, interleaved), which ggml-cpu computes with a scalar loop on x86.  This is `row_dot_multi_z` with
 // the block stride of the GGUF layout: the same unpack, the same VNNI dot, the same correction.
 namespace {
-template<int NT>
-inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, float* res) {
+template <int NT, bool Vbmi>
+inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks, float* res, const uint8_t* row_end) {
     __m512 acc[NT], corr[NT];
     for (int t = 0; t < NT; ++t) { acc[t] = _mm512_setzero_ps(); corr[t] = _mm512_setzero_ps(); }
     const __m512i base = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
     const __m512i dup = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+    constexpr size_t kPfAhead = 1728;   // ~1536-2048 B ahead (96 blocks of 18 B)
     for (int b0 = 0; b0 < nblocks; b0 += 8) {
+        const uint8_t* blk0 = row + (size_t) b0 * 18;
+        if ((size_t) (row_end - blk0) > kPfAhead + 128) {
+            _mm_prefetch((const char*) (blk0 + kPfAhead), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blk0 + kPfAhead + 64), _MM_HINT_T0);
+            _mm_prefetch((const char*) (blk0 + kPfAhead + 128), _MM_HINT_T0);
+        }
         const int nb = nblocks - b0 < 8 ? nblocks - b0 : 8;
         const __mmask16 m16 = nb >= 8 ? (__mmask16) 0xFFFF : (__mmask16) ((1u << (2 * nb)) - 1u);
         alignas(16) uint16_t sc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], row + (size_t) (b0 + i) * 18, 2);
+        for (int i = 0; i < nb; ++i) std::memcpy(&sc[i], blk0 + (size_t) i * 18, 2);
         const __m512 d8 = _mm512_castps256_ps512(_mm256_cvtph_ps(_mm_load_si128((const __m128i*) sc)));
         const __m512 dd = _mm512_maskz_mov_ps(m16, _mm512_permutexvar_ps(dup, d8));
         __m512 p[NT];
@@ -483,7 +505,7 @@ inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks,
         }
         for (int i = 0; i < nb; ++i) {
             const int b = b0 + i;
-            const __m512i w = unpack64_q2_0(row + (size_t) b * 18 + 2);
+            const __m512i w = unpack64_q2_0_t<Vbmi>(blk0 + (size_t) i * 18 + 2);
             const __m512i idx = _mm512_add_epi32(base, _mm512_set1_epi32(2 * i));
             for (int t = 0; t < NT; ++t) {
                 const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w,
@@ -494,28 +516,36 @@ inline void q2g_row_multi(const uint8_t* row, const ActQ* const* a, int nblocks,
     }
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(acc[t]) - _mm512_reduce_add_ps(corr[t]);
 }
-template<int NT>
+template <int NT, bool Vbmi>
 void q2g_rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, float* const* out, int r0, int r1) {
+    const uint8_t* const row_end = w + (size_t) r1 * row_bytes;
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        q2g_row_multi<NT>(w + (size_t) r * row_bytes, a, nblocks, res);
+        q2g_row_multi<NT, Vbmi>(w + (size_t) r * row_bytes, a, nblocks, res, row_end);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
+    }
+}
+template <bool Vbmi>
+void q2g_rows_nt(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
+                 float* const* out, int r0, int r1) {
+    switch (nt) {
+        case 1: q2g_rows<1, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 2: q2g_rows<2, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 3: q2g_rows<3, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 4: q2g_rows<4, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 5: q2g_rows<5, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 6: q2g_rows<6, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        case 7: q2g_rows<7, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
+        default: q2g_rows<8, Vbmi>(w, row_bytes, nblocks, a, out, r0, r1); break;
     }
 }
 }  // namespace
 
 void q2_0_gguf_rows_multi(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a, int nt,
                           float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: q2g_rows<1>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 2: q2g_rows<2>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 3: q2g_rows<3>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 4: q2g_rows<4>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 5: q2g_rows<5>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 6: q2g_rows<6>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        case 7: q2g_rows<7>(w, row_bytes, nblocks, a, out, r0, r1); break;
-        default: q2g_rows<8>(w, row_bytes, nblocks, a, out, r0, r1); break;
-    }
+    static const bool vbmi = cpu_vbmi_ok();
+    if (vbmi) q2g_rows_nt<true>(w, row_bytes, nblocks, a, nt, out, r0, r1);
+    else      q2g_rows_nt<false>(w, row_bytes, nblocks, a, nt, out, r0, r1);
 }
 
 void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,
