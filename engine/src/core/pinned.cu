@@ -422,6 +422,14 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 const uint64_t have = fstat(fd, &st2) == 0 ? (uint64_t) st2.st_blocks * 512u : 0;
                 const uint64_t need = file_bytes > have ? file_bytes - have : 0;
                 if (need > 0) {
+                    const uint64_t tmpfs_avail = (uint64_t) sf.f_bavail * (uint64_t) sf.f_bsize;
+                    if (tmpfs_avail > 0 && need > tmpfs_avail) {
+                        close(fd);
+                        note = "not enough room on tmpfs for the shared arena " + shared_file + ": it needs " +
+                               std::to_string((unsigned long long) (need >> 20)) + " MiB more and " +
+                               std::to_string((unsigned long long) (tmpfs_avail >> 20)) + " MiB are free";
+                        return nullptr;
+                    }
                     const uint64_t room = free_ram_room();
                     if (room != ~uint64_t{0} && need + (2ull << 30) > room) {
                         close(fd);
@@ -430,12 +438,19 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                                std::to_string((unsigned long long) (room >> 20)) + " MiB are free (2 GiB are kept back)";
                         return nullptr;
                     }
-                    const int fe = posix_fallocate(fd, 0, (off_t) file_bytes);
-                    if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
-                        close(fd);
-                        note = "not enough room for the shared arena " + shared_file + " (" +
-                               std::to_string((unsigned long long) (file_bytes >> 20)) + " MiB): " + std::strerror(fe);
-                        return nullptr;
+                    // Single-threaded posix_fallocate(46.84 GiB) on tmpfs spends ~4.0 s zero-filling 12M pages
+                    // on 1 core before the parallel NVMe readers overwrite them. Since we already verified both
+                    // tmpfs free blocks (fstatfs) and host/cgroup RAM headroom (free_ram_room), skip eager
+                    // fallocate by default so parallel readers fault pages concurrently (opt-in: STRATA_ARENA_FALLOCATE=1).
+                    const char* fa_env = std::getenv("STRATA_ARENA_FALLOCATE");
+                    if (fa_env != nullptr && std::atoi(fa_env) != 0) {
+                        const int fe = posix_fallocate(fd, 0, (off_t) file_bytes);
+                        if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
+                            close(fd);
+                            note = "not enough room for the shared arena " + shared_file + " (" +
+                                   std::to_string((unsigned long long) (file_bytes >> 20)) + " MiB): " + std::strerror(fe);
+                            return nullptr;
+                        }
                     }
                 }
             }
@@ -1425,6 +1440,39 @@ void PinnedArena::register_slices_parallel(int reg_threads, std::atomic<int>& re
         }
     }
     ready.store(INT_MAX, std::memory_order_release);
+}
+
+bool PinnedArena::register_one_slice(int slice_idx, const uint8_t** out_dev_ptr) {
+    if (out_dev_ptr != nullptr) *out_dev_ptr = nullptr;
+    const int n = (int) bounds_.size() - 1;
+    if (base == nullptr || slice_idx < 0 || slice_idx >= n) return false;
+    if (arena_no_register()) return false;
+    const uint64_t off = bounds_[(size_t) slice_idx];
+    const uint64_t len = bounds_[(size_t) slice_idx + 1] - off;
+    if (register_range(*this, (uint8_t*) base + off, len) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    void* dp = nullptr;
+    if (cudaHostGetDevicePointer(&dp, (void*) ((uint8_t*) base + off), 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dp = nullptr;
+    }
+    if (out_dev_ptr != nullptr) *out_dev_ptr = (const uint8_t*) dp;
+    {
+        std::lock_guard<std::mutex> lk(slice_mu_);
+        slice_starts.push_back(off);
+        ++registered_slices;
+        registered_bytes += len;
+    }
+    return true;
+}
+
+void PinnedArena::finalize_incremental_registration(const std::string& label) {
+    const int n = (int) bounds_.size() - 1;
+    std::lock_guard<std::mutex> lk(slice_mu_);
+    std::sort(slice_starts.begin(), slice_starts.end());
+    note = label + ": " + std::to_string(registered_slices) + " of " + std::to_string(n) + " slices pinned; " + note;
 }
 
 PinnedArena::~PinnedArena() {

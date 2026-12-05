@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -350,6 +351,101 @@ int main() {
         const bool r2 = read_file_bytes(arena_file, 0, &hdr2, sizeof hdr2);
         check(ok && !already_filled && r2 && hdr2.reserved[0] == kArenaFilled,
               "dead loader PID is taken over and re-filled cleanly");
+    }
+
+    std::printf("[d] Hot-first Phase 1 + on-demand fallback + Phase 2 streaming & kArenaFilled\n");
+    {
+        const fs::path hf_file = tmp.path / "hot-first-arena.bin";
+        EnvGuard e_hf("STRATA_ARENA_HOT_FIRST", "1");
+        EnvGuard e_pin("STRATA_ARENA_PIN_GIB", "none");
+        EnvGuard e_dir("STRATA_ARENA_DIRECT", "1");
+
+        strata::core::ArenaExpertSource src;
+        src.set_gguf(shard_a.string());
+        // Mark only 2 experts as hot (one in layer 0, one in layer 1); leave the other 6 for Phase 2 / on-demand.
+        const std::vector<std::pair<int32_t, int32_t>> prof = {{0, 1}, {1, 2}, {0, 0}, {1, 3}};
+        src.set_hot_first_profile(prof, 2);
+
+        std::string hf_err;
+        const bool opened = src.open(pack.string(), 2, NE, 2, hf_err, 0, hf_file.string());
+        check(opened && src.is_arena_streaming() && src.bg_reg_pending(),
+              "hot-first open succeeds in streaming mode" + (opened ? "" : ": " + hf_err));
+
+        // Verify shared_state is NOT yet kArenaFilled before Phase 2 completes.
+        SharedArenaHeaderView hdr_mid{};
+        const bool r_mid = read_file_bytes(hf_file, 0, &hdr_mid, sizeof hdr_mid);
+        check(r_mid && hdr_mid.reserved[0] != kArenaFilled && hdr_mid.reserved[0] != 0,
+              "shared_state stays in-progress (not kArenaFilled) before Phase 2");
+
+        // Verify hot experts are NOT transient and match exact bytes without on-demand reads.
+        check(!src.transient(0, 1) && !src.transient(1, 2) && src.transient(0, 3) && src.transient(1, 0),
+              "hot experts are non-transient; cold experts report transient before Phase 2");
+        const uint8_t* hot0 = src.blob(0, 1);
+        const uint8_t* hot1 = src.blob(1, 2);
+        const bool hot_match = hot0 != nullptr && hot1 != nullptr &&
+                               std::memcmp(hot0, buf_out.data() + L.blob_offset(0, 1), (size_t) L.blob_bytes(0)) == 0 &&
+                               std::memcmp(hot1, buf_out.data() + L.blob_offset(1, 2), (size_t) L.blob_bytes(1)) == 0 &&
+                               src.on_demand_reads() == 0;
+        check(hot_match, "Phase 1 hot experts return bit-exact bytes with zero on-demand reads");
+
+        // On-demand fallback BEFORE Phase 2 starts: copy_blob on cold (0, 3) and blob_at on cold (1, 0).
+        std::vector<uint8_t> tmp_copy((size_t) L.blob_bytes(0), 0);
+        const bool cb_ok = src.copy_blob(0, 3, tmp_copy.data());
+        const uint8_t* cold1 = src.blob_at(1, 0);
+        const bool od_match = cb_ok && cold1 != nullptr &&
+                              std::memcmp(tmp_copy.data(), buf_out.data() + L.blob_offset(0, 3), (size_t) L.blob_bytes(0)) == 0 &&
+                              std::memcmp(cold1, buf_out.data() + L.blob_offset(1, 0), (size_t) L.blob_bytes(1)) == 0 &&
+                              src.on_demand_reads() == 2 && !src.transient(0, 3) && !src.transient(1, 0);
+        check(od_match, "on-demand copy_blob & blob_at populate cold experts bit-identically");
+
+        // Launch Phase 2 while concurrent reader threads race across all experts.
+        src.start_shared_bg_reg();
+        std::atomic<bool> race_ok{true};
+        std::vector<std::thread> racers;
+        for (int t = 0; t < 4; ++t) {
+            racers.emplace_back([&, t] {
+                for (int iter = 0; iter < 4; ++iter) {
+                    for (int64_t l = 0; l < 2; ++l) {
+                        for (int64_t e = 0; e < NE; ++e) {
+                            const int64_t ee = (e + t) % NE;
+                            const uint8_t* p = src.blob(l, ee);
+                            if (p == nullptr ||
+                                std::memcmp(p, buf_out.data() + L.blob_offset(l, ee), (size_t) L.blob_bytes(l)) != 0) {
+                                race_ok.store(false, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : racers) th.join();
+        src.wait_hot_stream();
+        check(race_ok.load() && !src.hot_stream_active(), "concurrent readers racing Phase 2 read bit-exact bytes");
+
+        // After Phase 2, every expert is non-transient and shared_state == kArenaFilled with bit-exact file payload.
+        bool all_nt = true;
+        for (int64_t l = 0; l < 2; ++l)
+            for (int64_t e = 0; e < NE; ++e)
+                if (src.transient(l, e)) all_nt = false;
+        SharedArenaHeaderView hdr_done{};
+        std::vector<uint8_t> hf_pay((size_t) L.total, 0);
+        const bool r_done = read_file_bytes(hf_file, 0, &hdr_done, sizeof hdr_done) &&
+                            read_file_bytes(hf_file, kHeaderBytes, hf_pay.data(), hf_pay.size());
+        check(all_nt && r_done && hdr_done.reserved[0] == kArenaFilled && hf_pay == buf_out,
+              "Phase 2 publishes kArenaFilled and full arena payload matches load_experts_gguf");
+        src.close();
+
+        // Closing before Phase 2 completes resets shared_state to 0 so next launch recovers cleanly.
+        const fs::path hf_abort = tmp.path / "hot-first-abort.bin";
+        strata::core::ArenaExpertSource src_ab;
+        src_ab.set_gguf(shard_a.string());
+        src_ab.set_hot_first_profile(prof, 1);
+        const bool ab_open = src_ab.open(pack.string(), 2, NE, 2, hf_err, 0, hf_abort.string());
+        src_ab.close();  // closed without ever completing Phase 2
+        SharedArenaHeaderView hdr_ab{};
+        const bool r_ab = read_file_bytes(hf_abort, 0, &hdr_ab, sizeof hdr_ab);
+        check(ab_open && r_ab && hdr_ab.reserved[0] == 0,
+              "early close before Phase 2 completion resets shared_state to 0");
     }
 #endif
 

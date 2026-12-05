@@ -9365,6 +9365,47 @@ int main(int argc, char** argv) {
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                          (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
         const int arena_threads = o.pool_workers > 0 ? std::min(6, o.pool_workers) : 6;
+        // Hot-first cold streaming (#2): when enabled on a cold GGUF load with a profile, estimate VRAM
+        // ExpertCache capacity (+12% safety margin) so Phase 1 loads only the hot experts needed for cache_prefill
+        // before READY while Phase 2 streams the remaining layers in the background.
+        if (!early_shared_arena && !profile.empty()) {
+            const char* hf_env = std::getenv("STRATA_ARENA_HOT_FIRST");
+            if (hf_env != nullptr && hf_env[0] != '\0' && std::atoi(hf_env) != 0) {
+                const auto& pl = strata::kernels::cpu::expert_layout();
+                uint64_t cap_bytes = 0;
+                if (o.expert_cache > 0) {
+                    cap_bytes = (uint64_t) o.expert_cache * nibble_max_slot_bytes();
+                } else {
+                    const int64_t pf_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+                    int64_t mtp_b = (!o.mtp.empty() && native_head.loaded())
+                                        ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (use_df2 && native_head.loaded())
+                        mtp_b += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);
+#endif
+                    if (stages.empty())
+                        for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+                    const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
+                        : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
+                    const int64_t room = (int64_t) strata::core::device_free_bytes() -
+                                         ((((int64_t) o.vram_reserve_mib + pf_mib) << 20) + mtp_b + pipe_b);
+                    cap_bytes = room > 0 ? (uint64_t) room : 0;
+                }
+                cap_bytes = cap_bytes + cap_bytes / 8;  // +12.5% margin so 100% of xcache prefill slots hit Phase 1
+                uint64_t used = 0;
+                size_t hot_n = 0;
+                for (const auto& pr : profile) {
+                    const uint64_t b = pl.native ? (nib::slot_bytes(pr.first) + 255) / 256 * 256 : (uint64_t) pl.max_blob;
+                    if (used + b > cap_bytes) break;
+                    used += b;
+                    ++hot_n;
+                }
+                if (const char* hf_n = std::getenv("STRATA_ARENA_HOT_COUNT"); hf_n != nullptr && hf_n[0] != '\0') {
+                    hot_n = std::min<size_t>(profile.size(), (size_t) std::max<long long>(1, std::atoll(hf_n)));
+                }
+                if (hot_n > 0) arena_src.set_hot_first_profile(profile, hot_n);
+            }
+        }
         const bool arena_ok = early_shared_arena
             ? arena_src.finish_shared_async(err)
             : arena_src.open(o.pack, g.n_layers, g.n_expert, arena_threads, err, pin_limit,

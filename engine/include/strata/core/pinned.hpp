@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -106,8 +107,14 @@ struct PinnedArena {
     void register_slices_parallel(int reg_threads, std::atomic<int>& ready,
                                   const std::function<void(int, const uint8_t*)>& on_slice = {},
                                   const std::atomic<bool>* cancel = nullptr);
+    /// Registers a single deferred slice `slice_idx` (thread-safe across distinct slice indices) and writes its
+    /// GPU device alias (or nullptr if unavailable) to `*out_dev_ptr`. Returns true on success.
+    bool register_one_slice(int slice_idx, const uint8_t** out_dev_ptr = nullptr);
+    /// Finalizes metadata (`slice_starts` sort + `note`) after incremental `register_one_slice()` calls complete.
+    void finalize_incremental_registration(const std::string& label);
     std::vector<uint64_t> bounds_;
     std::vector<uint64_t> slice_starts;
+    std::mutex slice_mu_;
     /// #3431 (Windows, HIP): the address-space reservations under the GPU aliases of the registered ranges, released after them
     std::vector<void*> alias_claims;
     void* mapping_base = nullptr;     ///< actual mapping start; differs from base when a shared-file header exists

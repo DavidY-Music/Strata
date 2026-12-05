@@ -2792,8 +2792,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         // SSD, so the copies need many reads in flight - 32 threads and a 128-deep ring read a 4K chunk in 29 s
         // instead of 71 s on an RTX 5070 / NVMe PC (4 threads, 16 deep: the defaults, kept for every other source)
         bool files = false;
-        for (int64_t l = 0; src != nullptr && !files && l < g.n_layers; ++l)
-            for (int64_t e = 0; !files && e < g.n_expert; ++e) files = src->transient(l, e);
+        if (src != nullptr && !src->is_arena_streaming()) {
+            for (int64_t l = 0; !files && l < g.n_layers; ++l)
+                for (int64_t e = 0; !files && e < g.n_expert; ++e) files = src->transient(l, e);
+        }
         // #1353: ... but a source answers transient() for every blob it copies out of the GGUF, including the ones whose
         // pages are already in the page cache (a Q8 pack on a big-RAM box with a warm cache).  Those copies are memcpy
         // from RAM, where 32 threads and a 128-deep ring ran 4-7x slower than the defaults.  So ask the OS: the SSD
@@ -7830,6 +7832,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
                             if (pinned) {
+                                if (!stream_all && job_of[j] >= 0) m.stager->skip(job_of[j]);
                                 // DMA straight from the page-locked arena: the copy stream only waits for the slot
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                                 cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
@@ -9755,6 +9758,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
             if (pinned) {
+                if (job_of[u] >= 0) m.stager->skip(job_of[u]);
                 cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                 ++stats_.experts_dma;
             } else {

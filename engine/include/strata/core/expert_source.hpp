@@ -256,6 +256,9 @@ public:
     /// stays valid for the layer it was asked in and the next one or two; a consumer that keeps a blob longer (the
     /// prompt path's stager queues a whole chunk) copies it with `copy_blob` instead.
     virtual bool transient(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// True when this source is a RAM arena whose non-hot layers are temporarily streaming in the background
+    /// (hot-first cold load): Prefill::init keeps the compact RAM stager ring instead of the 32-thread SSD ring.
+    virtual bool is_arena_streaming() const { return false; }
     /// #1353: of the bytes `transient` experts would be copied from, the share whose pages are in RAM right now (a
     /// GGUF read in place whose page cache is warm), measured on a sample of up to `samples` experts; -1 when this
     /// source cannot tell (not a file source, or no residency query on this OS).  The prompt path's stager uses it to
@@ -1545,6 +1548,18 @@ public:
     /// Plan v0.3 P6: a native pack without experts.bin takes its experts from the model's GGUF: `native` is the
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }
+    /// Hot-first cold streaming (#2): BEFORE open(), supply the profile-ranked (layer, expert) pairs and the
+    /// number of top hot experts to load synchronously in Phase 1 before READY; the remaining layers stream
+    /// asynchronously in Phase 2 after `start_shared_bg_reg()`, with lock-free per-expert on-demand fallback.
+    void set_hot_first_profile(const std::vector<std::pair<int32_t, int32_t>>& profile, size_t hot_count) {
+        const size_t n = std::min(profile.size(), hot_count);
+        hot_profile_.assign(profile.begin(), profile.begin() + (ptrdiff_t) n);
+        hot_want_count_ = n;
+    }
+    bool is_arena_streaming() const override { return hot_stream_enabled_; }
+    bool hot_stream_active() const { return hot_stream_active_.load(std::memory_order_acquire); }
+    uint64_t on_demand_reads() const { return on_demand_reads_.load(std::memory_order_relaxed); }
+    void wait_hot_stream();
     void close();
 
     bool mapped() const { return base_ != nullptr; }
@@ -1558,6 +1573,9 @@ public:
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     /// Prefix pinning: the old rule (device_alias(layer, 0)); pin by need: at least one pinned range in the layer.
     bool pcie_layer(int64_t layer) const override;
+    bool transient(int64_t layer, int64_t expert) const override;
+    bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
+    bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) override;
     void prefetch(int64_t layer, int64_t expert) override;
     uint64_t release(int64_t layer, int64_t expert) override;
 
@@ -1661,6 +1679,31 @@ private:
     int async_bg_mode_ = 2;
     bool bg_reg_pending_ = false;
     void launch_async_reg_thread(void* arena_ptr);
+
+    // Hot-first background arena streaming (#2) state (allocated only when active on Linux cold GGUF load).
+    static constexpr uint8_t kExpEmpty   = 0;
+    static constexpr uint8_t kExpLoading = 1;
+    static constexpr uint8_t kExpReady   = 2;
+    std::vector<std::pair<int32_t, int32_t>> hot_profile_;
+    size_t hot_want_count_ = 0;
+    bool hot_stream_enabled_ = false;
+    bool stream_shared_leader_ = false;
+    bool stream_want_direct_ = false;
+    bool stream_drop_cache_ = false;
+    int64_t stream_n_layers_ = 0;
+    std::unique_ptr<std::atomic<uint8_t>[]> layer_ready_;
+    std::unique_ptr<std::atomic<uint8_t>[]> expert_state_;
+    std::atomic<bool> hot_stream_active_{false};
+    std::atomic<bool> hot_stream_cancel_{false};
+    std::atomic<bool> hot_stream_failed_{false};
+    std::atomic<bool> hot_stream_completed_{false};
+    mutable std::atomic<uint64_t> on_demand_reads_{0};
+    std::thread hot_stream_thr_;
+    std::vector<int> stream_fds_;
+    std::vector<std::string> stream_paths_;
+    std::vector<int> stream_role_fd_;
+    bool ensure_expert_ready(int64_t layer, int64_t expert) const;
+    void launch_hot_stream_thread(void* arena_ptr);
 };
 
 /// Plan v0.3 P6: checks native_experts.txt's GGUF spans against the files, before anything is read: each layer's

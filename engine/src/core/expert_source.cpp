@@ -28,6 +28,9 @@
 #ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -36,6 +39,7 @@
 #include <cstddef>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -6866,6 +6870,30 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         if (hw > eff_threads) eff_threads = std::min(16, hw);
     }
     const int64_t total_tasks = lay.n_layers * 3;
+    // Dual-NVMe parallel scheduling: when tasks span multiple shard files (and `ready == nullptr`),
+    // interleave tasks across shards proportionally in ascending file-offset order per shard so every
+    // NVMe controller stays saturated concurrently instead of reading shard 1 to completion before shard 2.
+    std::vector<int64_t> task_order((size_t) total_tasks);
+    if (ready == nullptr && name_to_fd.size() > 1) {
+        std::map<int, std::vector<int64_t>> by_fd;
+        for (int64_t t = 0; t < total_tasks; ++t) by_fd[role_fd[(size_t) t]].push_back(t);
+        std::vector<std::pair<double, int64_t>> keyed;
+        keyed.reserve((size_t) total_tasks);
+        for (auto& kv : by_fd) {
+            auto& vec = kv.second;
+            std::sort(vec.begin(), vec.end(), [&](int64_t a, int64_t b) {
+                return lay.gguf_off[(size_t) a] < lay.gguf_off[(size_t) b];
+            });
+            const double denom = (double) vec.size();
+            for (size_t i = 0; i < vec.size(); ++i)
+                keyed.emplace_back(((double) i + 0.5) / denom, vec[i]);
+        }
+        std::stable_sort(keyed.begin(), keyed.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i < keyed.size(); ++i) task_order[i] = keyed[i].second;
+    } else {
+        for (int64_t t = 0; t < total_tasks; ++t) task_order[(size_t) t] = t;
+    }
     auto worker_posix = [&]() {
         std::vector<uint8_t> buf;
         struct AlignedBuf {
@@ -6878,8 +6906,9 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 direct_buf.ptr = static_cast<uint8_t*>(raw);
         }
         for (;;) {
-            const int64_t task = next.fetch_add(1, std::memory_order_relaxed);
-            if (task >= total_tasks || bad.load(std::memory_order_relaxed)) break;
+            const int64_t slot = next.fetch_add(1, std::memory_order_relaxed);
+            if (slot >= total_tasks || bad.load(std::memory_order_relaxed)) break;
+            const int64_t task = task_order[(size_t) slot];
             const int64_t l = task / 3;
             const int r = (int) (task % 3);
             wait_ready(l);
@@ -7052,6 +7081,276 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
 #endif
 }
 
+#if !defined(_WIN32)
+namespace {
+
+bool pread_exact_posix(int fd, uint8_t* p, uint64_t n, uint64_t off) {
+    uint64_t done = 0;
+    while (done < n) {
+        const ssize_t got = ::pread(fd, p + done, (size_t) (n - done), (off_t) (off + done));
+        if (got > 0) done += (uint64_t) got;
+        else if (got < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+
+bool pread_direct_window_posix(int fd, uint8_t* p, uint64_t a0, uint64_t req, uint64_t min_needed) {
+    constexpr uint64_t kAlign = 4096;
+    uint64_t got_total = 0;
+    while (got_total < min_needed) {
+        if ((got_total & (kAlign - 1)) != 0) return false;
+        const uint64_t rem = req - got_total;
+        const ssize_t g = ::pread(fd, p + got_total, (size_t) rem, (off_t) (a0 + got_total));
+        if (g > 0) got_total += (uint64_t) g;
+        else if (g < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+
+void widen_thread_affinity_linux() {
+#if defined(__linux__)
+    cpu_set_t all;
+    CPU_ZERO(&all);
+    const int ncpu = std::min((int) CPU_SETSIZE, (int) std::max(1u, std::thread::hardware_concurrency()));
+    for (int c = 0; c < ncpu; ++c) CPU_SET(c, &all);
+    (void) sched_setaffinity(0, sizeof all, &all);
+#endif
+}
+
+// Phase 1 hot-first loader: reads ONLY the hot `(layer, expert)` subset from the GGUF shards in parallel,
+// coalescing adjacent expert runs per (layer, role) and interleaving tasks across shards for dual-NVMe bandwidth.
+LoadStats load_experts_gguf_hot_subset(
+    const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
+    const std::vector<std::vector<int32_t>>& hot_by_layer, int threads, bool want_direct, bool drop_cache) {
+    LoadStats st;
+    st.layers = (uint64_t) lay.n_layers;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    struct FdPool {
+        std::vector<int> fds;
+        ~FdPool() { for (int fd : fds) if (fd >= 0) ::close(fd); }
+    } fd_pool;
+    struct OpenShard {
+        int fd = -1;
+        bool is_direct = false;
+    };
+    std::map<std::string, OpenShard> name_to_fd;
+    std::vector<int> role_fd((size_t) (3 * lay.n_layers), -1);
+    std::vector<uint8_t> role_is_direct((size_t) (3 * lay.n_layers), 0);
+    std::vector<std::string> role_path((size_t) (3 * lay.n_layers));
+    bool any_direct = false;
+    uint64_t max_per = 0;
+    uint64_t expected_bytes = 0;
+
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        if (hot_by_layer[(size_t) l].empty()) continue;
+        const auto& fm = lay.fmt[(size_t) l];
+        const uint64_t blob = lay.bytes[(size_t) l];
+        expected_bytes += (uint64_t) hot_by_layer[(size_t) l].size() * blob;
+        max_per = std::max<uint64_t>(max_per, std::max<uint64_t>(fm.up_off, blob - fm.down_off));
+        for (int r = 0; r < 3; ++r) {
+            const std::string name = expert_gguf_file(gguf, lay, l, r);
+            role_path[(size_t) (3 * l + r)] = name;
+            auto it = name_to_fd.find(name);
+            if (it == name_to_fd.end()) {
+                OpenShard os{};
+#if defined(__linux__) && defined(O_DIRECT)
+                if (want_direct) {
+                    const int dfd = ::open(name.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+                    if (dfd >= 0) {
+                        os.fd = dfd;
+                        os.is_direct = true;
+                        any_direct = true;
+                    }
+                }
+#endif
+                if (os.fd < 0) {
+                    const int bfd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (bfd < 0) {
+                        st.seconds = -1.0;
+                        st.ok = false;
+                        st.error = "cannot open shard " + name + " during hot-first Phase 1";
+                        return st;
+                    }
+                    os.fd = bfd;
+                    os.is_direct = false;
+                }
+                fd_pool.fds.push_back(os.fd);
+                it = name_to_fd.emplace(name, os).first;
+            }
+            role_fd[(size_t) (3 * l + r)] = it->second.fd;
+            role_is_direct[(size_t) (3 * l + r)] = it->second.is_direct ? 1 : 0;
+        }
+    }
+
+    // Build dual-NVMe interleaved task list across active (layer, role) pairs.
+    std::vector<int64_t> tasks;
+    {
+        std::map<int, std::vector<int64_t>> by_fd;
+        for (int64_t l = 0; l < lay.n_layers; ++l) {
+            if (hot_by_layer[(size_t) l].empty()) continue;
+            for (int r = 0; r < 3; ++r) {
+                const int64_t t = 3 * l + r;
+                by_fd[role_fd[(size_t) t]].push_back(t);
+            }
+        }
+        std::vector<std::pair<double, int64_t>> keyed;
+        for (auto& kv : by_fd) {
+            auto& vec = kv.second;
+            std::sort(vec.begin(), vec.end(), [&](int64_t a, int64_t b) {
+                return lay.gguf_off[(size_t) a] < lay.gguf_off[(size_t) b];
+            });
+            const double denom = (double) vec.size();
+            for (size_t i = 0; i < vec.size(); ++i)
+                keyed.emplace_back(((double) i + 0.5) / denom, vec[i]);
+        }
+        std::stable_sort(keyed.begin(), keyed.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        tasks.reserve(keyed.size());
+        for (const auto& kv : keyed) tasks.push_back(kv.second);
+    }
+
+    std::mutex fb_mu;
+    std::map<std::string, int> fb_fds;
+    auto get_buffered_fd = [&](const std::string& name) -> int {
+        std::lock_guard<std::mutex> lk(fb_mu);
+        auto it = fb_fds.find(name);
+        if (it != fb_fds.end()) return it->second;
+        const int bfd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+        if (bfd >= 0) fd_pool.fds.push_back(bfd);
+        fb_fds.emplace(name, bfd);
+        return bfd;
+    };
+
+    constexpr uint64_t kAlign = 4096;
+    const uint64_t direct_buf_cap = std::max<uint64_t>(
+        8ull << 20, ((max_per * 4 + 2 * kAlign + kAlign - 1) / kAlign) * kAlign);
+    int eff_threads = std::max(1, threads);
+    if (const char* rt = std::getenv("STRATA_ARENA_READ_THREADS"); rt != nullptr && *rt) {
+        eff_threads = std::max(1, std::min(32, std::atoi(rt)));
+    } else {
+        const int hw = (int) std::thread::hardware_concurrency();
+        if (hw > eff_threads) eff_threads = std::min(16, hw);
+    }
+    eff_threads = std::min<int>(eff_threads, std::max<int>(1, (int) tasks.size()));
+
+    std::atomic<size_t> next{0};
+    std::atomic<bool> bad{false};
+    auto worker = [&]() {
+        widen_thread_affinity_linux();
+        struct AlignedBuf {
+            uint8_t* ptr = nullptr;
+            ~AlignedBuf() { if (ptr != nullptr) std::free(ptr); }
+        } direct_buf;
+        if (any_direct) {
+            void* raw = nullptr;
+            if (::posix_memalign(&raw, (size_t) kAlign, (size_t) direct_buf_cap) == 0)
+                direct_buf.ptr = static_cast<uint8_t*>(raw);
+        }
+        std::vector<uint8_t> buf;
+        for (;;) {
+            const size_t slot = next.fetch_add(1, std::memory_order_relaxed);
+            if (slot >= tasks.size() || bad.load(std::memory_order_relaxed)) break;
+            const int64_t task = tasks[slot];
+            const int64_t l = task / 3;
+            const int r = (int) (task % 3);
+            const auto& fm = lay.fmt[(size_t) l];
+            const uint64_t blob = lay.bytes[(size_t) l];
+            const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+            const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+            const uint64_t pbytes = per[r];
+            if (pbytes == 0) continue;
+            const int fd = role_fd[(size_t) task];
+            const uint64_t src = lay.gguf_off[(size_t) task];
+            const auto& hlist = hot_by_layer[(size_t) l];
+            const bool use_direct = role_is_direct[(size_t) task] && direct_buf.ptr != nullptr;
+            const uint64_t max_payload = use_direct ? (direct_buf_cap - 2 * kAlign) : (8ull << 20);
+            const uint64_t max_run = std::max<uint64_t>(1, max_payload / pbytes);
+            int fb_fd = -1;
+
+            size_t i = 0;
+            while (i < hlist.size()) {
+                if (bad.load(std::memory_order_relaxed)) return;
+                // Coalesce consecutive hot expert IDs into one contiguous read up to max_run.
+                size_t j = i + 1;
+                while (j < hlist.size() && hlist[j] == hlist[j - 1] + 1 && (uint64_t) (j - i) < max_run) ++j;
+                const uint64_t run_n = (uint64_t) (j - i);
+                const uint64_t e0 = (uint64_t) hlist[i];
+                const uint64_t nbytes = run_n * pbytes;
+                const uint64_t file_off = src + e0 * pbytes;
+
+                if (use_direct) {
+                    const uint64_t a0 = file_off & ~(kAlign - 1);
+                    const uint64_t lead = file_off - a0;
+                    const uint64_t a1 = (file_off + nbytes + kAlign - 1) & ~(kAlign - 1);
+                    const uint64_t req = a1 - a0;
+                    const uint64_t min_needed = lead + nbytes;
+                    bool ok = (fb_fd < 0) && pread_direct_window_posix(fd, direct_buf.ptr, a0, req, min_needed);
+                    if (!ok) {
+                        if (fb_fd < 0) fb_fd = get_buffered_fd(role_path[(size_t) task]);
+                        if (fb_fd < 0 || !pread_exact_posix(fb_fd, direct_buf.ptr + lead, nbytes, file_off)) {
+                            bad.store(true, std::memory_order_release);
+                            return;
+                        }
+                    }
+                    const uint8_t* q = direct_buf.ptr + lead;
+                    for (uint64_t k = 0; k < run_n; ++k)
+                        std::memcpy(dst + lay.blob_offset(l, (int64_t) (e0 + k)) + at[r], q + k * pbytes, (size_t) pbytes);
+                } else if (run_n == 1) {
+                    if (!pread_exact_posix(fd, dst + lay.blob_offset(l, (int64_t) e0) + at[r], pbytes, file_off)) {
+                        bad.store(true, std::memory_order_release);
+                        return;
+                    }
+#if defined(__linux__)
+                    if (drop_cache) {
+                        const uint64_t d0 = (file_off + kAlign - 1) & ~(kAlign - 1);
+                        const uint64_t d1 = (file_off + nbytes) & ~(kAlign - 1);
+                        if (d1 > d0) (void) strata::core::page_cache_drop::drop_range(fd, d0, d1 - d0);
+                    }
+#endif
+                } else {
+                    if (buf.size() < nbytes) buf.resize((size_t) nbytes);
+                    if (!pread_exact_posix(fd, buf.data(), nbytes, file_off)) {
+                        bad.store(true, std::memory_order_release);
+                        return;
+                    }
+                    for (uint64_t k = 0; k < run_n; ++k)
+                        std::memcpy(dst + lay.blob_offset(l, (int64_t) (e0 + k)) + at[r], buf.data() + k * pbytes, (size_t) pbytes);
+#if defined(__linux__)
+                    if (drop_cache) {
+                        const uint64_t d0 = (file_off + kAlign - 1) & ~(kAlign - 1);
+                        const uint64_t d1 = (file_off + nbytes) & ~(kAlign - 1);
+                        if (d1 > d0) (void) strata::core::page_cache_drop::drop_range(fd, d0, d1 - d0);
+                    }
+#endif
+                }
+                i = j;
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve((size_t) (eff_threads - 1));
+    for (int i = 1; i < eff_threads; ++i) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+
+    if (bad) {
+        st.seconds = -1.0;
+        st.ok = false;
+        st.error = "short read or unreadable shard during hot-first Phase 1";
+        return st;
+    }
+    st.bytes = expected_bytes;
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return st;
+}
+
+}  // namespace
+#endif
+
 ArenaExpertSource::~ArenaExpertSource() { close(); }
 
 void ArenaExpertSource::launch_async_reg_thread(void* arena_ptr) {
@@ -7198,7 +7497,337 @@ bool ArenaExpertSource::finish_shared_async(std::string& err) {
 void ArenaExpertSource::start_shared_bg_reg() {
     if (!bg_reg_pending_ || arena_ == nullptr) return;
     bg_reg_pending_ = false;
-    launch_async_reg_thread(arena_);
+    if (hot_stream_enabled_) {
+        launch_hot_stream_thread(arena_);
+    } else {
+        launch_async_reg_thread(arena_);
+    }
+}
+
+void ArenaExpertSource::wait_hot_stream() {
+    if (hot_stream_thr_.joinable()) {
+        hot_stream_thr_.join();
+        if (arena_ != nullptr) {
+            PinnedArena* a = static_cast<PinnedArena*>(arena_);
+            pinned_bytes_ = a->registered_bytes;
+            note_ = a->note;
+        }
+    }
+}
+
+void ArenaExpertSource::launch_hot_stream_thread(void* arena_ptr) {
+#if defined(_WIN32)
+    (void) arena_ptr;
+#else
+    if (arena_ptr == nullptr || hot_stream_thr_.joinable()) return;
+    PinnedArena* a = static_cast<PinnedArena*>(arena_ptr);
+    const int dev = async_reg_dev_;
+    const int reg_threads = async_reg_threads_;
+    hot_stream_cancel_.store(false, std::memory_order_relaxed);
+    async_reg_cancel_.store(false, std::memory_order_relaxed);
+    hot_stream_thr_ = std::thread([this, a, dev, reg_threads] {
+        widen_thread_affinity_linux();
+        const auto t_start = std::chrono::steady_clock::now();
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const int64_t n_layers = stream_n_layers_;
+        const int64_t n_expert = n_expert_;
+        constexpr int64_t kBatch = 16;
+        constexpr uint64_t kAlign = 4096;
+        constexpr uint64_t kArenaFilled = ~uint64_t{0};
+
+        // Optional per-shard O_DIRECT fds for Phase 2 bulk streaming (closed on exit; buffered stream_fds_ stay open).
+        struct DirectFdGuard {
+            std::vector<int> fds;
+            ~DirectFdGuard() { for (int fd : fds) if (fd >= 0) ::close(fd); }
+        } dir_guard;
+        dir_guard.fds.assign(stream_paths_.size(), -1);
+        bool any_direct = false;
+#if defined(__linux__) && defined(O_DIRECT)
+        if (stream_want_direct_) {
+            for (size_t i = 0; i < stream_paths_.size(); ++i) {
+                const int dfd = ::open(stream_paths_[i].c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+                if (dfd >= 0) {
+                    dir_guard.fds[i] = dfd;
+                    any_direct = true;
+                }
+            }
+        }
+#endif
+
+        // Pipelined per-layer cudaHostRegister worker pool fed as each layer finishes Phase 2.
+        std::mutex reg_mu;
+        std::condition_variable reg_cv;
+        std::deque<int> reg_q;
+        bool reg_done = false;
+        std::atomic<int> reg_ok_count{0};
+        const bool do_reg = !arena_no_register();
+        const int eff_reg_threads = do_reg ? std::max(1, std::min(reg_threads, (int) n_layers)) : 0;
+        std::vector<std::thread> reg_pool;
+        reg_pool.reserve((size_t) eff_reg_threads);
+        for (int t = 0; t < eff_reg_threads; ++t) {
+            reg_pool.emplace_back([&, dev] {
+                widen_thread_affinity_linux();
+                (void) cudaSetDevice(dev);
+                for (;;) {
+                    int l = -1;
+                    {
+                        std::unique_lock<std::mutex> lk(reg_mu);
+                        reg_cv.wait(lk, [&] {
+                            return !reg_q.empty() || reg_done ||
+                                   hot_stream_cancel_.load(std::memory_order_acquire) ||
+                                   async_reg_cancel_.load(std::memory_order_acquire);
+                        });
+                        if (hot_stream_cancel_.load(std::memory_order_acquire) ||
+                            async_reg_cancel_.load(std::memory_order_acquire))
+                            return;
+                        if (reg_q.empty()) {
+                            if (reg_done) return;
+                            continue;
+                        }
+                        l = reg_q.front();
+                        reg_q.pop_front();
+                    }
+                    const uint8_t* dp = nullptr;
+                    if (a->register_one_slice(l, &dp)) {
+                        if (dev_slice_atomic_ != nullptr && l >= 0 && l < dev_slice_atomic_n_)
+                            dev_slice_atomic_[(size_t) l].store(dp, std::memory_order_release);
+                        reg_ok_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+
+        auto push_reg = [&](int l) {
+            if (!do_reg) return;
+            {
+                std::lock_guard<std::mutex> lk(reg_mu);
+                reg_q.push_back(l);
+            }
+            reg_cv.notify_one();
+        };
+
+        // Enqueue any layers that were ALREADY 100% filled in Phase 1 (e.g., small synthetic models).
+        std::vector<int64_t> unready_layers;
+        unready_layers.reserve((size_t) n_layers);
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (layer_ready_[(size_t) l].load(std::memory_order_acquire) != 0) {
+                push_reg((int) l);
+            } else {
+                unready_layers.push_back(l);
+            }
+        }
+
+        // Order unready layers to drive BOTH NVMe drives concurrently (interleaved pairs: 1 shard-A layer +
+        // 1 shard-B layer in parallel, with layer 0 always first so early forward-pass layers complete first).
+        struct BatchJob {
+            int32_t layer;
+            int32_t e0;
+        };
+        std::vector<BatchJob> jobs;
+        const int64_t num_batches = (n_expert + kBatch - 1) / kBatch;
+        std::unique_ptr<std::atomic<int>[]> batches_left(new std::atomic<int>[(size_t) n_layers]);
+        for (int64_t l = 0; l < n_layers; ++l) batches_left[(size_t) l].store((int) num_batches, std::memory_order_relaxed);
+
+        {
+            std::map<int, std::vector<int64_t>> by_shard;
+            for (int64_t l : unready_layers) by_shard[stream_role_fd_[(size_t) (3 * l)]].push_back(l);
+            std::vector<std::vector<int64_t>> groups;
+            for (auto& kv : by_shard) groups.push_back(std::move(kv.second));
+            // Pair up active layers across shards so 2 layers (1 per NVMe) stream concurrently and finish tightly.
+            std::vector<size_t> pos(groups.size(), 0);
+            for (;;) {
+                std::vector<int64_t> active_set;
+                if (groups.size() >= 2) {
+                    for (size_t g = 0; g < groups.size(); ++g) {
+                        if (pos[g] < groups[g].size()) active_set.push_back(groups[g][pos[g]++]);
+                    }
+                } else if (groups.size() == 1 && pos[0] < groups[0].size()) {
+                    active_set.push_back(groups[0][pos[0]++]);
+                }
+                if (active_set.empty()) break;
+                for (int64_t b = 0; b < num_batches; ++b) {
+                    for (int64_t l : active_set) {
+                        jobs.push_back({(int32_t) l, (int32_t) (b * kBatch)});
+                    }
+                }
+            }
+        }
+
+        uint64_t max_batch_bytes = 0;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            const auto& fm = lay.fmt[(size_t) l];
+            const uint64_t blob = lay.bytes[(size_t) l];
+            const uint64_t pmax = std::max<uint64_t>(fm.up_off, blob - fm.down_off);
+            max_batch_bytes = std::max<uint64_t>(max_batch_bytes, pmax * (uint64_t) kBatch);
+        }
+        const uint64_t direct_buf_cap = ((max_batch_bytes + 2 * kAlign + kAlign - 1) / kAlign) * kAlign;
+
+        const int hw = std::max(1, (int) std::thread::hardware_concurrency());
+        int bg_readers = std::min(8, std::max(2, hw / 2));
+        if (const char* env_rt = std::getenv("STRATA_ARENA_BG_READ_THREADS"); env_rt != nullptr && *env_rt)
+            bg_readers = std::max(1, std::min(16, std::atoi(env_rt)));
+        bg_readers = std::min<int>(bg_readers, std::max<int>(1, (int) jobs.size()));
+
+        std::atomic<size_t> next_job{0};
+        auto reader_worker = [&]() {
+            widen_thread_affinity_linux();
+            struct AlignedBuf {
+                uint8_t* ptr = nullptr;
+                ~AlignedBuf() { if (ptr != nullptr) std::free(ptr); }
+            } direct_buf;
+            if (any_direct && direct_buf_cap > 0) {
+                void* raw = nullptr;
+                if (::posix_memalign(&raw, (size_t) kAlign, (size_t) direct_buf_cap) == 0)
+                    direct_buf.ptr = static_cast<uint8_t*>(raw);
+            }
+            std::vector<uint8_t> buf;
+            uint8_t* dst_base = const_cast<uint8_t*>(base_);
+
+            for (;;) {
+                if (hot_stream_cancel_.load(std::memory_order_acquire) ||
+                    hot_stream_failed_.load(std::memory_order_acquire))
+                    break;
+                const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
+                if (ji >= jobs.size()) break;
+                const int64_t l = jobs[ji].layer;
+                const int64_t e0 = jobs[ji].e0;
+                const int64_t B = std::min<int64_t>(kBatch, n_expert - e0);
+
+                uint8_t claimed[kBatch] = {};
+                int any_claimed = 0;
+                for (int64_t k = 0; k < B; ++k) {
+                    uint8_t expected = kExpEmpty;
+                    if (expert_state_[(size_t) (l * n_expert + e0 + k)].compare_exchange_strong(
+                            expected, kExpLoading, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        claimed[k] = 1;
+                        ++any_claimed;
+                    }
+                }
+
+                if (any_claimed > 0) {
+                    const auto& fm = lay.fmt[(size_t) l];
+                    const uint64_t blob = lay.bytes[(size_t) l];
+                    const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+                    const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+                    bool ok = true;
+                    for (int r = 0; r < 3 && ok; ++r) {
+                        const uint64_t pbytes = per[r];
+                        if (pbytes == 0) continue;
+                        const int sidx = stream_role_fd_[(size_t) (3 * l + r)];
+                        const int dfd = dir_guard.fds[(size_t) sidx];
+                        const int bfd = stream_fds_[(size_t) sidx];
+                        const uint64_t file_off = lay.gguf_off[(size_t) (3 * l + r)] + (uint64_t) e0 * pbytes;
+                        const uint64_t nbytes = (uint64_t) B * pbytes;
+                        const uint8_t* src_ptr = nullptr;
+
+                        if (dfd >= 0 && direct_buf.ptr != nullptr) {
+                            const uint64_t a0 = file_off & ~(kAlign - 1);
+                            const uint64_t lead = file_off - a0;
+                            const uint64_t a1 = (file_off + nbytes + kAlign - 1) & ~(kAlign - 1);
+                            const uint64_t req = a1 - a0;
+                            const uint64_t min_needed = lead + nbytes;
+                            if (pread_direct_window_posix(dfd, direct_buf.ptr, a0, req, min_needed)) {
+                                src_ptr = direct_buf.ptr + lead;
+                            } else {
+                                ok = pread_exact_posix(bfd, direct_buf.ptr + lead, nbytes, file_off);
+                                src_ptr = direct_buf.ptr + lead;
+                            }
+                        } else {
+                            if (buf.size() < nbytes) buf.resize((size_t) nbytes);
+                            ok = pread_exact_posix(bfd, buf.data(), nbytes, file_off);
+                            src_ptr = buf.data();
+#if defined(__linux__)
+                            if (ok && stream_drop_cache_) {
+                                const uint64_t d0 = (file_off + kAlign - 1) & ~(kAlign - 1);
+                                const uint64_t d1 = (file_off + nbytes) & ~(kAlign - 1);
+                                if (d1 > d0) (void) strata::core::page_cache_drop::drop_range(bfd, d0, d1 - d0);
+                            }
+#endif
+                        }
+                        if (!ok) break;
+                        for (int64_t k = 0; k < B; ++k) {
+                            if (claimed[k]) {
+                                std::memcpy(dst_base + lay.blob_offset(l, e0 + k) + at[r],
+                                            src_ptr + (uint64_t) k * pbytes, (size_t) pbytes);
+                            }
+                        }
+                    }
+
+                    if (!ok) {
+                        for (int64_t k = 0; k < B; ++k)
+                            if (claimed[k])
+                                expert_state_[(size_t) (l * n_expert + e0 + k)].store(kExpEmpty, std::memory_order_release);
+                        hot_stream_failed_.store(true, std::memory_order_release);
+                        break;
+                    }
+                    for (int64_t k = 0; k < B; ++k)
+                        if (claimed[k])
+                            expert_state_[(size_t) (l * n_expert + e0 + k)].store(kExpReady, std::memory_order_release);
+                }
+
+                // If this was the last batch of layer `l`, drain any in-flight on-demand reader, publish
+                // `layer_ready_[l] = 1`, and enqueue layer `l` for pipelined `cudaHostRegister`.
+                if (batches_left[(size_t) l].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    bool layer_ok = !hot_stream_cancel_.load(std::memory_order_acquire) &&
+                                    !hot_stream_failed_.load(std::memory_order_acquire);
+                    for (int64_t e = 0; e < n_expert && layer_ok; ++e) {
+                        uint8_t s;
+                        while ((s = expert_state_[(size_t) (l * n_expert + e)].load(std::memory_order_acquire)) == kExpLoading) {
+                            if (hot_stream_cancel_.load(std::memory_order_acquire)) { layer_ok = false; break; }
+                            std::this_thread::yield();
+                        }
+                        if (s != kExpReady) layer_ok = false;
+                    }
+                    if (layer_ok) {
+                        layer_ready_[(size_t) l].store(1, std::memory_order_release);
+                        push_reg((int) l);
+                    }
+                }
+            }
+        };
+
+        if (!jobs.empty()) {
+            std::vector<std::thread> rpool;
+            rpool.reserve((size_t) (bg_readers - 1));
+            for (int t = 1; t < bg_readers; ++t) rpool.emplace_back(reader_worker);
+            reader_worker();
+            for (auto& th : rpool) th.join();
+        }
+        const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+
+        int64_t ready_layers = 0;
+        for (int64_t l = 0; l < n_layers; ++l)
+            ready_layers += layer_ready_[(size_t) l].load(std::memory_order_acquire) ? 1 : 0;
+
+        const bool all_ok = (ready_layers == n_layers) &&
+                            !hot_stream_cancel_.load(std::memory_order_acquire) &&
+                            !hot_stream_failed_.load(std::memory_order_acquire);
+        if (all_ok) {
+            hot_stream_completed_.store(true, std::memory_order_release);
+            if (stream_shared_leader_ && a->shared_state != nullptr)
+                a->shared_state->store(kArenaFilled, std::memory_order_release);
+            hot_stream_active_.store(false, std::memory_order_release);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(reg_mu);
+            reg_done = true;
+        }
+        reg_cv.notify_all();
+        for (auto& th : reg_pool) th.join();
+
+        const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (!hot_stream_cancel_.load(std::memory_order_acquire)) {
+            if (do_reg) a->finalize_incremental_registration("hot-first pipelined cudaHostRegister");
+            std::fprintf(stderr,
+                         "strata generate: hot-first Phase 2 done: %lld/%lld layers filled in %.2f s, "
+                         "%d slices registered in %.2f s (on-demand=%llu)\n",
+                         (long long) ready_layers, (long long) n_layers, fill_s,
+                         reg_ok_count.load(std::memory_order_relaxed), total_s,
+                         (unsigned long long) on_demand_reads_.load(std::memory_order_relaxed));
+        }
+    });
+#endif
 }
 
 void ArenaExpertSource::wait_async_reg() {
@@ -7458,6 +8087,14 @@ bool ArenaExpertSource::prewarm_shared_arena(const std::string& pack_dir, const 
             const uint64_t have = ::fstat(fd, &st2) == 0 ? (uint64_t) st2.st_blocks * 512u : 0;
             const uint64_t need = file_bytes > have ? file_bytes - have : 0;
             if (need > 0) {
+                const uint64_t tmpfs_avail = (uint64_t) sf.f_bavail * (uint64_t) sf.f_bsize;
+                if (tmpfs_avail > 0 && need > tmpfs_avail) {
+                    ::close(fd);
+                    err = "prewarm_shared_arena: not enough tmpfs room for " + shared_arena_file +
+                          " (needs " + std::to_string((unsigned long long) (need >> 20)) + " MiB, " +
+                          std::to_string((unsigned long long) (tmpfs_avail >> 20)) + " MiB free)";
+                    return false;
+                }
                 detail::HostMemory hm;
                 if (detail::host_available_memory(hm) && need + (2ull << 30) > hm.available) {
                     ::close(fd);
@@ -7466,12 +8103,15 @@ bool ArenaExpertSource::prewarm_shared_arena(const std::string& pack_dir, const 
                           std::to_string((unsigned long long) (hm.available >> 20)) + " MiB available)";
                     return false;
                 }
-                const int fe = ::posix_fallocate(fd, 0, (off_t) file_bytes);
-                if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
-                    ::close(fd);
-                    err = "prewarm_shared_arena: posix_fallocate failed on " + shared_arena_file + ": " +
-                          std::strerror(fe);
-                    return false;
+                const char* fa_env = std::getenv("STRATA_ARENA_FALLOCATE");
+                if (fa_env != nullptr && std::atoi(fa_env) != 0) {
+                    const int fe = ::posix_fallocate(fd, 0, (off_t) file_bytes);
+                    if (fe != 0 && fe != EOPNOTSUPP && fe != EINVAL) {
+                        ::close(fd);
+                        err = "prewarm_shared_arena: posix_fallocate failed on " + shared_arena_file + ": " +
+                              std::strerror(fe);
+                        return false;
+                    }
                 }
             }
         }
@@ -7863,6 +8503,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const bool deferred = !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 && shared_arena_file.empty() &&
                           (defer_env != nullptr && defer_env[0] != 0 && defer_env[0] != '0');
     const bool cold_bg_reg = false;
+    const bool hot_first_eligible = false;
 #else
     const bool deferred = false;
     // Linux cold load (#1): defer per-layer cudaHostRegister until after READY (reusing start_shared_bg_reg /
@@ -7872,10 +8513,17 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     const bool cold_bg_opt_in = (cold_bg_env == nullptr || cold_bg_env[0] == '\0' || std::atoi(cold_bg_env) != 0);
     const bool cold_bg_reg = cold_bg_opt_in && !by_need && max_pinned_bytes == 0 && arena_pin_cap_gib() == -1 &&
                              !padded_ && !arena_no_register();
+    // Hot-first background streaming (#2): load only top hot experts before READY, stream remaining layers
+    // post-READY with pipelined per-layer cudaHostRegister and lock-free on-demand fallback.
+    const char* hf_env = std::getenv("STRATA_ARENA_HOT_FIRST");
+    const bool hf_opt_in = (hf_env != nullptr && hf_env[0] != '\0' && std::atoi(hf_env) != 0);
+    const bool hot_first_eligible = hf_opt_in && from_gguf && !hot_profile_.empty() && !by_need &&
+                                    max_pinned_bytes == 0 && !padded_ && !arena_mmap &&
+                                    (cold_bg_reg || arena_no_register());
 #endif
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)
-                   : (deferred || cold_bg_reg)
+                   : (deferred || cold_bg_reg || hot_first_eligible)
                              ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{},
                                                shared_arena_file, pack_hash)
                              : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
@@ -7952,11 +8600,108 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         });
     }
     const std::atomic<int>* rp = deferred ? &ready : nullptr;
+    const bool hot_first_active = hot_first_eligible && !arena_skip;
     if (arena_skip) {
         st.ok = true;
         st.bytes = want;
         st.seconds = 0.0;
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
+    } else if (hot_first_active) {
+#if !defined(_WIN32)
+        // Hot-first Phase 1: open persistent read-only buffered shard fds (for on-demand fallback + Phase 2 fallback),
+        // load only the hot_profile_ experts synchronously, and defer the remaining layers to Phase 2 after READY.
+        bool want_direct = unbuffered;
+#if defined(__linux__) && defined(O_DIRECT)
+        if (const char* env_dir = std::getenv("STRATA_ARENA_DIRECT"); env_dir != nullptr && *env_dir) {
+            if (std::strcmp(env_dir, "1") == 0) want_direct = true;
+            else if (std::strcmp(env_dir, "0") == 0) want_direct = false;
+        }
+#endif
+        bool drop_cache = false;
+#if defined(__linux__)
+        if (const char* env_dc = std::getenv("STRATA_ARENA_DROP_CACHE"); env_dc != nullptr && *env_dc)
+            drop_cache = (env_dc[0] != '0');
+        else
+            drop_cache = strata::core::page_cache_drop::enabled();
+#endif
+        stream_fds_.clear();
+        stream_paths_.clear();
+        stream_role_fd_.assign((size_t) (3 * n_layers), -1);
+        std::map<std::string, int> path_to_idx;
+        bool open_ok = true;
+        for (int64_t l = 0; l < n_layers && open_ok; ++l) {
+            for (int r = 0; r < 3 && open_ok; ++r) {
+                const std::string name = expert_gguf_file(gguf_, lay, l, r);
+                auto it = path_to_idx.find(name);
+                if (it == path_to_idx.end()) {
+                    const int bfd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (bfd < 0) {
+                        st.ok = false;
+                        st.error = "cannot open shard " + name + " for hot-first streaming";
+                        open_ok = false;
+                        break;
+                    }
+                    const int idx = (int) stream_fds_.size();
+                    stream_fds_.push_back(bfd);
+                    stream_paths_.push_back(name);
+                    it = path_to_idx.emplace(name, idx).first;
+                }
+                stream_role_fd_[(size_t) (3 * l + r)] = it->second;
+            }
+        }
+        if (open_ok) {
+            std::vector<std::vector<int32_t>> hot_by_layer((size_t) n_layers);
+            for (const auto& pr : hot_profile_) {
+                if (pr.first >= 0 && pr.first < n_layers && pr.second >= 0 && pr.second < n_expert)
+                    hot_by_layer[(size_t) pr.first].push_back(pr.second);
+            }
+            size_t hot_unique = 0;
+            for (int64_t l = 0; l < n_layers; ++l) {
+                auto& v = hot_by_layer[(size_t) l];
+                std::sort(v.begin(), v.end());
+                v.erase(std::unique(v.begin(), v.end()), v.end());
+                hot_unique += v.size();
+            }
+            st = load_experts_gguf_hot_subset(gguf_, a->data(), lay, hot_by_layer, readers, want_direct, drop_cache);
+            if (st.ok) {
+                layer_ready_.reset(new std::atomic<uint8_t>[(size_t) n_layers]);
+                expert_state_.reset(new std::atomic<uint8_t>[(size_t) (n_layers * n_expert)]);
+                for (int64_t l = 0; l < n_layers; ++l) layer_ready_[(size_t) l].store(0, std::memory_order_relaxed);
+                for (int64_t idx = 0; idx < n_layers * n_expert; ++idx)
+                    expert_state_[(size_t) idx].store(kExpEmpty, std::memory_order_relaxed);
+                for (int64_t l = 0; l < n_layers; ++l) {
+                    for (int32_t e : hot_by_layer[(size_t) l])
+                        expert_state_[(size_t) (l * n_expert + e)].store(kExpReady, std::memory_order_release);
+                    if ((int64_t) hot_by_layer[(size_t) l].size() == n_expert)
+                        layer_ready_[(size_t) l].store(1, std::memory_order_release);
+                }
+                hot_stream_enabled_ = true;
+                stream_shared_leader_ = arena_leader;
+                stream_want_direct_ = want_direct;
+                stream_drop_cache_ = drop_cache;
+                stream_n_layers_ = n_layers;
+                hot_stream_active_.store(true, std::memory_order_release);
+                hot_stream_cancel_.store(false, std::memory_order_release);
+                hot_stream_failed_.store(false, std::memory_order_release);
+                hot_stream_completed_.store(false, std::memory_order_release);
+                on_demand_reads_.store(0, std::memory_order_relaxed);
+                const double gib = (double) st.bytes / 1073741824.0;
+                const double rate = st.seconds > 0.0 ? gib / st.seconds : 0.0;
+                std::fprintf(stderr,
+                             "strata generate: hot-first Phase 1: loaded %zu/%lld hot experts (%.2f GiB) in %.2f s "
+                             "(%.2f GiB/s, %s); %lld experts deferred to background stream\n",
+                             hot_unique, (long long) (n_layers * n_expert), gib, st.seconds, rate,
+                             want_direct ? "O_DIRECT" : "buffered",
+                             (long long) (n_layers * n_expert - (int64_t) hot_unique));
+            }
+        }
+        if (!st.ok) {
+            for (int fd : stream_fds_) if (fd >= 0) ::close(fd);
+            stream_fds_.clear();
+            stream_paths_.clear();
+            stream_role_fd_.clear();
+        }
+#endif
     } else if (from_gguf) {
         st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr);
     } else {
@@ -7966,7 +8711,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
                                      /*drop_behind=*/strata::core::page_cache_drop::enabled());   // integrated gfx11 under Linux
     }
     if (reg.joinable()) reg.join();
-    {
+    if (!hot_first_active) {
         bool log_unbuffered = unbuffered;
         std::string log_why = why;
 #if defined(__linux__) && defined(O_DIRECT)
@@ -7991,14 +8736,14 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         err = "ArenaExpertSource: the expert load was refused: " + (st.error.empty() ? std::string("unknown") : st.error);
         return false;
     }
-    if (st.bytes != want) {
+    if (!hot_first_active && st.bytes != want) {
         if (arena_leader) arena_state->store(0, std::memory_order_release);
         delete a;
         err = "ArenaExpertSource: the load read " + std::to_string(st.bytes) + " B of " + std::to_string(want);
         return false;
     }
-    if (arena_leader) arena_state->store(kArenaFilled, std::memory_order_release);   // the others may use (and skip reading) it
-    if (std::getenv("STRATA_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
+    if (arena_leader && !hot_first_active) arena_state->store(kArenaFilled, std::memory_order_release);   // the others may use (and skip reading) it
+    if (!hot_first_active && std::getenv("STRATA_VERIFY_ARENA") != nullptr) {   // tests: the loaded arena's checksum, any loader
         std::fprintf(stderr, "strata generate: expert arena checksum %016llx (%.2f GiB)\n",
                      (unsigned long long) fnv1a64(a->data(), want), (double) want / (1ull << 30));
     }
@@ -8033,9 +8778,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     slice_bytes_ = a->slice_bytes;
     pin_start_.clear(); pin_end_.clear(); pin_dev_.clear(); layer_pcie_.clear();
     ranges_ = false;
-    if (cold_bg_reg) {
+    if (cold_bg_reg || hot_first_active) {
         int dev = 0;
-        (void) cudaGetDevice(&dev);
+        if (!arena_no_register()) (void) cudaGetDevice(&dev);
         int reg_threads = std::max(1, std::min(4, (int) std::thread::hardware_concurrency()));
         if (const char* rt = std::getenv("STRATA_ARENA_REG_THREADS"); rt != nullptr && *rt)
             reg_threads = std::max(1, std::min(16, std::atoi(rt)));
@@ -8047,8 +8792,10 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         async_reg_threads_ = reg_threads;
         async_bg_mode_ = 2;
         bg_reg_pending_ = true;
-        pinned_bytes_ = want;
-        note_ = "cudaHostRegister per layer (deferred post-READY, cold load): " + a->note;
+        pinned_bytes_ = arena_no_register() ? 0 : want;
+        note_ = hot_first_active
+                    ? ("hot-first background streaming + pipelined per-layer cudaHostRegister: " + a->note)
+                    : ("cudaHostRegister per layer (deferred post-READY, cold load): " + a->note);
     } else {
         pinned_bytes_ = a->registered_bytes;
         if (a->by_need) {
@@ -8103,9 +8850,30 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 
 void ArenaExpertSource::close() {
     bg_reg_pending_ = false;
+    hot_stream_cancel_.store(true, std::memory_order_release);
     async_reg_cancel_.store(true, std::memory_order_release);
+    if (hot_stream_thr_.joinable()) hot_stream_thr_.join();
     if (async_reg_thr_.joinable()) async_reg_thr_.join();
+    hot_stream_cancel_.store(false, std::memory_order_release);
     async_reg_cancel_.store(false, std::memory_order_release);
+    if (stream_shared_leader_ && !hot_stream_completed_.load(std::memory_order_acquire) && arena_ != nullptr) {
+        PinnedArena* a = static_cast<PinnedArena*>(arena_);
+        if (a->shared_state != nullptr) a->shared_state->store(0, std::memory_order_release);
+    }
+    stream_shared_leader_ = false;
+    hot_stream_enabled_ = false;
+    hot_stream_active_.store(false, std::memory_order_release);
+    hot_stream_failed_.store(false, std::memory_order_release);
+    hot_stream_completed_.store(false, std::memory_order_release);
+    stream_n_layers_ = 0;
+#if !defined(_WIN32)
+    for (int fd : stream_fds_) if (fd >= 0) ::close(fd);
+#endif
+    stream_fds_.clear();
+    stream_paths_.clear();
+    stream_role_fd_.clear();
+    layer_ready_.reset();
+    expert_state_.reset();
     if (async_arena_ != nullptr) {
         delete static_cast<PinnedArena*>(async_arena_);
         async_arena_ = nullptr;
@@ -8213,11 +8981,73 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
 }
 
+bool ArenaExpertSource::ensure_expert_ready(int64_t layer, int64_t expert) const {
+    if (!layer_ready_) return true;
+    if (layer < 0 || layer >= stream_n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    if (layer_ready_[(size_t) layer].load(std::memory_order_acquire) != 0) return true;
+    const size_t idx = (size_t) (layer * n_expert_ + expert);
+    uint8_t st = expert_state_[idx].load(std::memory_order_acquire);
+    if (st == kExpReady) return true;
+#if !defined(_WIN32)
+    if (st == kExpEmpty &&
+        expert_state_[idx].compare_exchange_strong(st, kExpLoading,
+                                                   std::memory_order_acq_rel, std::memory_order_acquire)) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const auto& fm = lay.fmt[(size_t) layer];
+        const uint64_t bb = lay.bytes[(size_t) layer];
+        const uint64_t per[3] = {fm.up_off, fm.up_off, bb - fm.down_off};
+        const uint64_t at[3] = {0, fm.up_off, fm.down_off};
+        uint8_t* dst = const_cast<uint8_t*>(base_) + arena_off(layer, expert);
+        bool ok = true;
+        for (int r = 0; r < 3 && ok; ++r) {
+            if (per[r] == 0) continue;
+            const int fd = stream_fds_[(size_t) stream_role_fd_[(size_t) (3 * layer + r)]];
+            const uint64_t file_off = lay.gguf_off[(size_t) (3 * layer + r)] + (uint64_t) expert * per[r];
+            ok = pread_exact_posix(fd, dst + at[r], per[r], file_off);
+        }
+        if (!ok) {
+            expert_state_[idx].store(kExpEmpty, std::memory_order_release);
+            return false;
+        }
+        expert_state_[idx].store(kExpReady, std::memory_order_release);
+        on_demand_reads_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+#endif
+    while ((st = expert_state_[idx].load(std::memory_order_acquire)) == kExpLoading) {
+        std::this_thread::yield();
+    }
+    return st == kExpReady;
+}
+
+bool ArenaExpertSource::transient(int64_t layer, int64_t expert) const {
+    if (!layer_ready_ || layer < 0 || layer >= stream_n_layers_ || expert < 0 || expert >= n_expert_) return false;
+    if (layer_ready_[(size_t) layer].load(std::memory_order_acquire) != 0) return false;
+    const size_t idx = (size_t) (layer * n_expert_ + expert);
+    return expert_state_[idx].load(std::memory_order_acquire) != kExpReady;
+}
+
+bool ArenaExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
+    if (base_ == nullptr || dst == nullptr) return false;
+    if (layer < 0 || expert < 0 || expert >= n_expert_) return false;
+    if (!ensure_expert_ready(layer, expert)) return false;
+    reads_.fetch_add(1, std::memory_order_relaxed);
+    std::memcpy(dst, base_ + arena_off(layer, expert), (size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+    return true;
+}
+
+bool ArenaExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (!copy_blob(layers[i], experts[i], dst[i])) return false;
+    return true;
+}
+
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr) return nullptr;
     if (layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
+    if (!ensure_expert_ready(layer, expert)) return nullptr;
     reads_.fetch_add(1, std::memory_order_relaxed);
     // Pointer arithmetic into resident memory.  No fault, no copy, no mapping - which is the entire point of
     // this class over `FileExpertSource`.
@@ -8228,6 +9058,7 @@ const uint8_t* ArenaExpertSource::blob_at(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return nullptr;
     const int64_t idx = layer * n_expert_ + expert;
     if (idx < 0 || idx >= blobs_) return nullptr;
+    if (!ensure_expert_ready(layer, expert)) return nullptr;
     return base_ + arena_off(layer, expert);   // (the padded layout of pin by need too)
 }
 
