@@ -769,7 +769,9 @@ Gemm::~Gemm() {
     if (unpadded_x_) cudaFree(unpadded_x_);
     if (i8_x_) cudaFree(i8_x_);
     if (i8_sx_) cudaFree(i8_sx_);
-    if (i8_sw_) cudaFree(i8_sw_);
+    if (i8_sx_qf_) cudaFree(i8_sx_qf_);
+    for (int i = 0; i < kI8SwSlots; ++i)
+        if (i8_sw_[i]) cudaFree(i8_sw_[i]);
     if (!external_) {
         if (scratch_) cudaFree(scratch_);
         if (workspace_) cudaFree(workspace_);
@@ -1529,9 +1531,10 @@ void launch_i32_to_f32_rescale(float* Y, const float* sX, const float* sW, int64
 }  // namespace
 #endif
 
-bool Gemm::ensure_i8_bufs(int64_t need_sw, int64_t need_sx) {
+bool Gemm::ensure_i8_bufs(int64_t need_sw, int64_t need_sx, int sw_slot) {
 #if !defined(__HIPCC__)
     if (i8_failed_) return false;
+    if (sw_slot < 0 || sw_slot >= kI8SwSlots) sw_slot = 0;
     if (i8_x_ == nullptr) {
         size_t x_bytes = 48u << 20;   // 48 MiB reusable activation slice buffer (fits full 16K x 2560 = 40 MiB in 1 slice!)
         size_t fb = 0, tb = 0;
@@ -1569,24 +1572,40 @@ bool Gemm::ensure_i8_bufs(int64_t need_sw, int64_t need_sx) {
         }
         i8_sx_cap_ = sx_cap;
     }
-    if (need_sw > i8_sw_cap_) {
-        if (i8_sw_ != nullptr) {
+    if (sw_slot == 2 && need_sx > i8_sx_qf_cap_) {
+        if (i8_sx_qf_ != nullptr) {
             (void) cudaStreamSynchronize((cudaStream_t) stream_);
-            cudaFree(i8_sw_);
-            i8_sw_ = nullptr;
-            i8_sw_cap_ = 0;
+            cudaFree(i8_sx_qf_);
+            i8_sx_qf_ = nullptr;
+            i8_sx_qf_cap_ = 0;
         }
-        const int64_t cap = std::max<int64_t>(need_sw, 16384);
-        if (cudaMalloc((void**) &i8_sw_, (size_t) cap * sizeof(float)) != cudaSuccess) {
+        const int64_t sx_cap = std::max<int64_t>(20480, need_sx);
+        if (cudaMalloc((void**) &i8_sx_qf_, (size_t) sx_cap * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
             i8_failed_ = true;
             return false;
         }
-        i8_sw_cap_ = cap;
+        i8_sx_qf_cap_ = sx_cap;
+    }
+    if (need_sw > i8_sw_cap_[sw_slot]) {
+        if (i8_sw_[sw_slot] != nullptr) {
+            (void) cudaStreamSynchronize((cudaStream_t) stream_);
+            cudaFree(i8_sw_[sw_slot]);
+            i8_sw_[sw_slot] = nullptr;
+            i8_sw_cap_[sw_slot] = 0;
+        }
+        const int64_t min_cap = (sw_slot == 1) ? 4096 : 16384;
+        const int64_t cap = std::max<int64_t>(need_sw, min_cap);
+        if (cudaMalloc((void**) &i8_sw_[sw_slot], (size_t) cap * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            i8_failed_ = true;
+            return false;
+        }
+        i8_sw_cap_[sw_slot] = cap;
     }
     return true;
 #else
-    (void) need_sw; (void) need_sx;
+    (void) need_sw; (void) need_sx; (void) sw_slot;
     return false;
 #endif
 }
@@ -1604,7 +1623,11 @@ void Gemm::materialize_i32(float* Y, const I8Deferred& d, int64_t T, int64_t N, 
 int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_src, float* Y, int64_t T,
                             int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx, I8Deferred* defer_i32) {
 #if !defined(__HIPCC__)
-    if (defer_i32 != nullptr) *defer_i32 = {};
+    int req_slot = 0;
+    if (defer_i32 != nullptr) {
+        req_slot = (defer_i32->slot >= 0 && defer_i32->slot < kI8SwSlots) ? defer_i32->slot : 0;
+        defer_i32->clear();
+    }
     const int mode = dense_i8_mode();
     if (!dense_i8_eligible(mode, T, N, K, ldy, beta, ldx)) return 0;
     if (scratch_ == nullptr || W_src == nullptr || X == nullptr || Y == nullptr) return 0;
@@ -1628,7 +1651,9 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
     const size_t f16_off_bytes = ((size_t) w_bytes + 31u) & ~(size_t) 31u;
     if (!direct_w && (int64_t) (f16_off_bytes + (size_t) w_bytes * 2u) > scratch_bytes) return 0;
 
-    if (!ensure_i8_bufs(N, T)) return 0;
+    const bool want_defer_req = (defer_i32 != nullptr) && i8_fuse_on();
+    const int eff_slot = want_defer_req ? req_slot : 0;
+    if (!ensure_i8_bufs(N, T, eff_slot)) return 0;
 
     int64_t max_t = (int64_t) (i8_x_bytes_ / (size_t) K);
     if (max_t > i8_sx_cap_) max_t = i8_sx_cap_;
@@ -1641,7 +1666,7 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
     }
 
     int8_t* const w_q = reinterpret_cast<int8_t*>(scratch_);
-    float* const sw = i8_sw_;
+    float* const sw = i8_sw_[eff_slot];
     if (direct_w) {
         if (ggml_type == -1) {
             launch_quant_16_to_i8<true>(static_cast<const uint16_t*>(W_src), w_q, sw, N, K, st_cuda);
@@ -1680,7 +1705,7 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
                        last_i8_x_bf16_ == x_bf16;
     if (!single_slice) last_i8_x_ptr_ = nullptr;
 
-    const bool want_defer = (defer_i32 != nullptr) && i8_fuse_on() && (T <= i8_sx_cap_);
+    const bool want_defer = want_defer_req && (T <= i8_sx_cap_) && (eff_slot != 2 || T <= i8_sx_qf_cap_);
     const int32_t alpha_i32 = 1;
     const int32_t beta_i32 = 0;
     int64_t rows_done = 0;
@@ -1722,11 +1747,24 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
     }
 
     if (want_defer && rows_done == T) {
-        defer_i32->sx = i8_sx_;
-        defer_i32->sw = sw;
-        static std::atomic<bool> fuse_logged{false};
-        if (!fuse_logged.exchange(true)) {
-            std::fprintf(stderr, "prefill gemm: fused INT32->FP32 rescale on (STRATA_PF_DENSE_I8_FUSE=1)\n");
+        const float* sx_out = i8_sx_;
+        if (eff_slot == 2) {
+            if (cudaMemcpyAsync(i8_sx_qf_, i8_sx_, (size_t) T * sizeof(float), cudaMemcpyDeviceToDevice, st_cuda) ==
+                cudaSuccess) {
+                sx_out = i8_sx_qf_;
+            } else {
+                (void) cudaGetLastError();
+                launch_i32_to_f32_rescale(Y, i8_sx_, sw, T, N, ldy, st_cuda);
+                sx_out = nullptr;
+            }
+        }
+        if (sx_out != nullptr) {
+            defer_i32->sx = sx_out;
+            defer_i32->sw = sw;
+            static std::atomic<bool> fuse_logged{false};
+            if (!fuse_logged.exchange(true)) {
+                std::fprintf(stderr, "prefill gemm: fused INT32->FP32 rescale on (STRATA_PF_DENSE_I8_FUSE=1)\n");
+            }
         }
     }
 
@@ -1742,7 +1780,7 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
     }
     return rows_done;
 #else
-    if (defer_i32 != nullptr) *defer_i32 = {};
+    if (defer_i32 != nullptr) defer_i32->clear();
     (void) X; (void) x_bf16; (void) ggml_type; (void) W_src; (void) Y;
     (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) ldx;
     return 0;
@@ -1883,7 +1921,8 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                float beta, int64_t ldx, bool x_f16) {
+                float beta, int64_t ldx, bool x_f16, I8Deferred* defer_i32) {
+    if (defer_i32 != nullptr) defer_i32->clear();
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
@@ -2025,7 +2064,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
 #if !defined(__HIPCC__)
     if (!x_f16) {
-        const int64_t done = dense_i8_gemm(X, true, -1, W, Y, T, N, K, ldy, beta, ldx);
+        const int64_t done = dense_i8_gemm(X, true, -1, W, Y, T, N, K, ldy, beta, ldx, defer_i32);
         if (done >= T) return;
         if (done > 0) {
             X += done * (ldx ? ldx : K);
@@ -2230,7 +2269,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx, I8Deferred* defer_i32) {
-    if (defer_i32 != nullptr) *defer_i32 = {};
+    if (defer_i32 != nullptr) defer_i32->clear();
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory

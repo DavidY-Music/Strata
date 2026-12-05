@@ -1964,8 +1964,8 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     const bool z_i32 = (nm != nullptr && nm->z_sx != nullptr && nm->z_sw != nullptr);
     if (z_i32 && !lean_np1) return cudaErrorNotSupported;
     const size_t need_smem = lean_np1
-        ? (h_f16 ? (nm ? kTcScanSmemNp1<true, true> : kTcScanSmemNp1<false, true>)
-                 : (nm ? kTcScanSmemNp1<true, false> : kTcScanSmemNp1<false, false>))
+        ? (h_f16 ? (nm ? (z_i32 ? kTcScanSmemNp1<true, true, true> : kTcScanSmemNp1<true, true, false>) : kTcScanSmemNp1<false, true>)
+                 : (nm ? (z_i32 ? kTcScanSmemNp1<true, false, true> : kTcScanSmemNp1<true, false, false>) : kTcScanSmemNp1<false, false>))
         : (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>);
     {
         int dev = 0, major = 0, sms = 0, smem = 0;
@@ -1999,9 +1999,9 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
             if (ai == 8) {
-                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true>);
+                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true, true>);
             } else if (ai == 7) {
-                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, false>);
+                cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, false, true>);
             } else if (ai == 6) {
                 cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true>);
             } else if (ai == 5) {
@@ -2034,7 +2034,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                 gdn_tc_prep_np1_kernel<true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
                 if (nm) {
                     if (z_i32)
-                        gdn_tc_scan_np1_kernel<true, true, true><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, true>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->z_sx, nm->z_sw);
+                        gdn_tc_scan_np1_kernel<true, true, true><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, true, true>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->z_sx, nm->z_sw);
                     else
                         gdn_tc_scan_np1_kernel<true, true, false><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, true>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
                 } else
@@ -2043,7 +2043,7 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                 gdn_tc_prep_np1_kernel<false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
                 if (nm) {
                     if (z_i32)
-                        gdn_tc_scan_np1_kernel<true, false, true><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->z_sx, nm->z_sw);
+                        gdn_tc_scan_np1_kernel<true, false, true><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, false, true>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16, nm->z_sx, nm->z_sw);
                     else
                         gdn_tc_scan_np1_kernel<true, false, false><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
                 } else
@@ -2996,16 +2996,26 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
 }
 
 // ---------------------------------------------------------------- MoE
-template <int REG>
+template <int REG, bool I32 = false>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T) {
+                             int64_t T, const float* __restrict__ sx = nullptr, const float* __restrict__ sw = nullptr) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
-    const float* lg = logits + t * (REG * 32);
     float v[REG];
+    if constexpr (I32) {
+        const float sxt = __ldg(sx + t);
+        const int32_t* lg = reinterpret_cast<const int32_t*>(logits) + t * (REG * 32);
 #pragma unroll
-    for (int i = 0; i < REG; ++i) v[i] = lg[lane + i * 32];
+        for (int i = 0; i < REG; ++i) {
+            const int e = lane + i * 32;
+            v[i] = static_cast<float>(lg[e]) * (sxt * __ldg(sw + e));
+        }
+    } else {
+        const float* lg = logits + t * (REG * 32);
+#pragma unroll
+        for (int i = 0; i < REG; ++i) v[i] = lg[lane + i * 32];
+    }
     float mx = -INFINITY;
 #pragma unroll
     for (int i = 0; i < REG; ++i) mx = fmaxf(mx, v[i]);
@@ -3092,18 +3102,56 @@ __global__ void swiglu_split_f16_kernel(const float* __restrict__ gu, uint16_t* 
     const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
     h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
 }
+template <bool G_I32 = false, bool U_I32 = false>
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
-                                   int64_t n) {
+                                   int64_t n, const float* __restrict__ g_sx = nullptr, const float* __restrict__ g_sw = nullptr,
+                                   const float* __restrict__ u_sx = nullptr, const float* __restrict__ u_sw = nullptr) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FFC) return;
-    const float a = g[i];
-    h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+    float a, b;
+    if constexpr (G_I32) {
+        const int64_t r = i / FFC, c = i % FFC;
+        a = static_cast<float>(reinterpret_cast<const int32_t*>(g)[i]) * (__ldg(g_sx + r) * __ldg(g_sw + c));
+    } else {
+        a = g[i];
+    }
+    if constexpr (U_I32) {
+        const int64_t r = i / FFC, c = i % FFC;
+        b = static_cast<float>(reinterpret_cast<const int32_t*>(u)[i]) * (__ldg(u_sx + r) * __ldg(u_sw + c));
+    } else {
+        b = u[i];
+    }
+    h16[i] = hf_sat(a / (1.0f + __expf(-a)) * b);
 }
+template <bool I32 = false>
 __global__ void swiglu_pair4_kernel(const float4* __restrict__ g, const float4* __restrict__ u,
-                                    uint2* __restrict__ h16, int64_t n4) {
+                                    uint2* __restrict__ h16, int64_t n4,
+                                    const float* __restrict__ g_sx = nullptr, const float* __restrict__ g_sw = nullptr,
+                                    const float* __restrict__ u_sx = nullptr, const float* __restrict__ u_sw = nullptr) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
-    const float4 a = g[i], b = u[i];
+    float4 a, b;
+    if constexpr (I32) {
+        constexpr int64_t FFC4 = FFC / 4;
+        const int64_t r = i / FFC4, c4 = i % FFC4;
+        const float sxg = __ldg(g_sx + r);
+        const float sxu = (u_sx == g_sx) ? sxg : __ldg(u_sx + r);
+        const float4 swg = __ldg(reinterpret_cast<const float4*>(g_sw) + c4);
+        const float4 swu = __ldg(reinterpret_cast<const float4*>(u_sw) + c4);
+        const int4 gi = reinterpret_cast<const int4*>(g)[i];
+        const int4 ui = reinterpret_cast<const int4*>(u)[i];
+        a.x = static_cast<float>(gi.x) * (sxg * swg.x);
+        a.y = static_cast<float>(gi.y) * (sxg * swg.y);
+        a.z = static_cast<float>(gi.z) * (sxg * swg.z);
+        a.w = static_cast<float>(gi.w) * (sxg * swg.w);
+        b.x = static_cast<float>(ui.x) * (sxu * swu.x);
+        b.y = static_cast<float>(ui.y) * (sxu * swu.y);
+        b.z = static_cast<float>(ui.z) * (sxu * swu.z);
+        b.w = static_cast<float>(ui.w) * (sxu * swu.w);
+    } else {
+        a = g[i];
+        b = u[i];
+    }
     const uint16_t h0 = hf_sat(a.x / (1.0f + __expf(-a.x)) * b.x);
     const uint16_t h1 = hf_sat(a.y / (1.0f + __expf(-a.y)) * b.y);
     const uint16_t h2 = hf_sat(a.z / (1.0f + __expf(-a.z)) * b.z);
@@ -3234,11 +3282,46 @@ __global__ void moe_combine_bf16_kernel(const uint16_t* __restrict__ Dm, const i
     bo[2 * i + 1] = make_float4(s1.x + sh1.x * g, s1.y + sh1.y * g, s1.z + sh1.z * g, s1.w + sh1.w * g);
 }
 
+template <bool I32 = false>
 __global__ void moe_shared_init_kernel(const float* __restrict__ shared, const float* __restrict__ sg,
-                                       float* __restrict__ acc, int64_t T) {
+                                       float* __restrict__ acc, int64_t T,
+                                       const float* __restrict__ sh_sx = nullptr,
+                                       const float* __restrict__ sh_sw = nullptr) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    acc[i] = shared[i] * sigm(sg[i / N]);
+    const int64_t t = i / N;
+    float v;
+    if constexpr (I32) {
+        const int64_t d = i % N;
+        v = static_cast<float>(reinterpret_cast<const int32_t*>(shared)[i]) * (__ldg(sh_sx + t) * __ldg(sh_sw + d));
+    } else {
+        v = shared[i];
+    }
+    acc[i] = v * sigm(__ldg(sg + t));
+}
+template <bool I32 = false>
+__global__ void moe_shared_init4_kernel(const float4* __restrict__ shared, const float* __restrict__ sg,
+                                        float4* __restrict__ acc, int64_t T,
+                                        const float* __restrict__ sh_sx = nullptr,
+                                        const float* __restrict__ sh_sw = nullptr) {
+    constexpr int64_t N4 = N / 4;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N4) return;
+    const int64_t t = i / N4;
+    const float g = sigm(__ldg(sg + t));
+    if constexpr (I32) {
+        const int64_t d4 = i % N4;
+        const float sx = __ldg(sh_sx + t);
+        const float4 sw = __ldg(reinterpret_cast<const float4*>(sh_sw) + d4);
+        const int4 qi = reinterpret_cast<const int4*>(shared)[i];
+        acc[i] = make_float4((static_cast<float>(qi.x) * (sx * sw.x)) * g,
+                             (static_cast<float>(qi.y) * (sx * sw.y)) * g,
+                             (static_cast<float>(qi.z) * (sx * sw.z)) * g,
+                             (static_cast<float>(qi.w) * (sx * sw.w)) * g);
+    } else {
+        const float4 s = shared[i];
+        acc[i] = make_float4(s.x * g, s.y * g, s.z * g, s.w * g);
+    }
 }
 // grid (n_u, ceil(N / 256)): one token of the group per block row, its rows summed in order
 __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ u_tok,
@@ -3295,19 +3378,30 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
 // Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
 // in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
 // row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
-template <bool TAB>
+template <bool TAB, bool I32 = false>
 __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int64_t in_ts, int64_t in_hs, float* out,
                                                             int64_t out_ts, const float* __restrict__ w, int64_t heads,
                                                             int64_t dim, float eps, int64_t pos0, float theta_scale,
                                                             float freq_scale, float corr_low, float corr_high,
                                                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
-                                                            strata::kernels::RopeTab rt) {
+                                                            strata::kernels::RopeTab rt,
+                                                            const float* __restrict__ in_sx = nullptr,
+                                                            const float* __restrict__ in_sw = nullptr) {
     __shared__ float sh[32];
     __shared__ float sv[256];
     const int64_t row = blockIdx.x;             // t * heads + h
     const int64_t t = row / heads, h = row % heads;
     const int tid = threadIdx.x;
-    const float x = tid < dim ? in[t * in_ts + h * in_hs + tid] : 0.0f;
+    float x = 0.0f;
+    if (tid < dim) {
+        if constexpr (I32) {
+            const int64_t col = h * in_hs + tid;
+            x = static_cast<float>(reinterpret_cast<const int32_t*>(in)[t * in_ts + col]) *
+                (__ldg(in_sx + t) * __ldg(in_sw + col));
+        } else {
+            x = in[t * in_ts + h * in_hs + tid];
+        }
+    }
     // rms_rows_kernel: ss += r[c] * r[c] from 0, one column a thread (dim <= 256) = the rounded square.  The empty asm makes the
     // square a value the compiler cannot fold into the first add of block_sum's butterfly (it did: fma(x, x, other lane's
     // square) is another rounding than the sum of two rounded squares; hip_qsa_nr_parity found it on gfx1151, and __fmul_rn
@@ -3337,16 +3431,35 @@ __global__ void __launch_bounds__(256) rms_rope_rows_kernel(const float* in, int
         o[tid] = sv[tid];
     }
 }
-__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n) {
+template <bool I32 = false>
+__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t n,
+                               const float* __restrict__ qf_sx = nullptr, const float* __restrict__ qf_sw = nullptr) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    q[i] = qf[CompiledQsaQueryRows::query_offset(i)];
+    const int64_t off = CompiledQsaQueryRows::query_offset(i);
+    if constexpr (I32) {
+        const int64_t t = i / CompiledQsaQueryRows::width;
+        const int64_t col = off - t * (2 * CompiledQsaQueryRows::width);
+        q[i] = static_cast<float>(reinterpret_cast<const int32_t*>(qf)[off]) * (__ldg(qf_sx + t) * __ldg(qf_sw + col));
+    } else {
+        q[i] = qf[off];
+    }
 }
+template <bool I32 = false>
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
-                                 int64_t n, int64_t ld16) {
+                                 int64_t n, int64_t ld16,
+                                 const float* __restrict__ qf_sx = nullptr, const float* __restrict__ qf_sw = nullptr) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
+    const int64_t off = CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim;
+    float gate;
+    if constexpr (I32) {
+        const int64_t t = i / CompiledQsaQueryRows::width;
+        const int64_t col = off - t * (2 * CompiledQsaQueryRows::width);
+        gate = static_cast<float>(reinterpret_cast<const int32_t*>(qf)[off]) * (__ldg(qf_sx + t) * __ldg(qf_sw + col));
+    } else {
+        gate = qf[off];
+    }
     o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
 }
 
@@ -4599,7 +4712,7 @@ bool gdn_z_i32_ready(int64_t T) {
             dev_ok[dev] = -1;
         } else {
             const bool ok = strata::cc_major_of(major) >= 8 && sms >= HV &&
-                            (size_t) strata::smem_optin_of(smem) >= kTcScanSmemNp1<true, false>;
+                            (size_t) strata::smem_optin_of(smem) >= kTcScanSmemNp1<true, false, true>;
             dev_ok[dev] = ok ? 1 : -1;
         }
     }
@@ -4625,13 +4738,22 @@ void gdn_recurrence_state_only_ext(float* state, const float* h, const float* ga
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false, ext_scratch, ext_bytes);
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
-    if (n_expert == 512)
-        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 256)
-        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
+           const float* sx, const float* sw) {
+    const bool i32 = (sx != nullptr && sw != nullptr);
+    if (n_expert == 512) {
+        if (i32) route_kernel<16, true><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, sx, sw);
+        else     route_kernel<16, false><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    } else if (n_expert == 256) {
+        if (i32) route_kernel<8, true><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, sx, sw);
+        else     route_kernel<8, false><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    } else {
+        if (i32) {
+            std::fprintf(stderr, "prefill route: deferred INT32 logits unsupported for n_expert=%lld\n", (long long) n_expert);
+            std::exit(1);
+        }
         strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
+    }
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
@@ -4668,19 +4790,36 @@ void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bo
     swiglu_split_f16_kernel<<<blocks_for(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h16, rows, n_ff, interleaved);
     check("swiglu_split_f16");
 }
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream,
+                 const float* g_sx, const float* g_sw, const float* u_sx, const float* u_sw) {
     if (n <= 0) return;
+    const bool gi = (g_sx != nullptr && g_sw != nullptr);
+    const bool ui = (u_sx != nullptr && u_sw != nullptr);
     if constexpr ((FFC & 3) == 0) {
-        if ((((uintptr_t) g | (uintptr_t) u) & 15u) == 0 && (((uintptr_t) h16) & 7u) == 0) {
+        if (gi == ui && (((uintptr_t) g | (uintptr_t) u) & 15u) == 0 && (((uintptr_t) h16) & 7u) == 0 &&
+            (!gi || (((uintptr_t) g_sw | (uintptr_t) u_sw) & 15u) == 0)) {
             const int64_t n4 = n * (FFC / 4);
-            swiglu_pair4_kernel<<<blocks_for(n4), 256, 0, (cudaStream_t) stream>>>(
-                reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u),
-                reinterpret_cast<uint2*>(h16), n4);
+            if (gi) {
+                swiglu_pair4_kernel<true><<<blocks_for(n4), 256, 0, (cudaStream_t) stream>>>(
+                    reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u),
+                    reinterpret_cast<uint2*>(h16), n4, g_sx, g_sw, u_sx, u_sw);
+            } else {
+                swiglu_pair4_kernel<false><<<blocks_for(n4), 256, 0, (cudaStream_t) stream>>>(
+                    reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u),
+                    reinterpret_cast<uint2*>(h16), n4);
+            }
             check("swiglu_pair");
             return;
         }
     }
-    swiglu_pair_kernel<<<blocks_for(n * FFC), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
+    if (gi && ui)
+        swiglu_pair_kernel<true, true><<<blocks_for(n * FFC), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n, g_sx, g_sw, u_sx, u_sw);
+    else if (gi)
+        swiglu_pair_kernel<true, false><<<blocks_for(n * FFC), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n, g_sx, g_sw, nullptr, nullptr);
+    else if (ui)
+        swiglu_pair_kernel<false, true><<<blocks_for(n * FFC), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n, nullptr, nullptr, u_sx, u_sw);
+    else
+        swiglu_pair_kernel<false, false><<<blocks_for(n * FFC), 256, 0, (cudaStream_t) stream>>>(g, u, h16, n);
     check("swiglu_pair");
 }
 bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream) {
@@ -4855,9 +4994,27 @@ void moe_combine_bf16(const uint16_t* Dm16, const int32_t* slot, const float* w,
         Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
     check("moe_combine_bf16");
 }
-void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
+void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream,
+                     const float* sh_sx, const float* sh_sw) {
     if (T <= 0) return;
-    moe_shared_init_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(shared, sg, acc, T);
+    const bool i32 = (sh_sx != nullptr && sh_sw != nullptr);
+    if constexpr ((N & 3) == 0) {
+        if ((((uintptr_t) shared | (uintptr_t) acc) & 15u) == 0 && (!i32 || ((uintptr_t) sh_sw & 15u) == 0)) {
+            if (i32) {
+                moe_shared_init4_kernel<true><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+                    reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(acc), T, sh_sx, sh_sw);
+            } else {
+                moe_shared_init4_kernel<false><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+                    reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(acc), T);
+            }
+            check("moe_shared_init");
+            return;
+        }
+    }
+    if (i32)
+        moe_shared_init_kernel<true><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(shared, sg, acc, T, sh_sx, sh_sw);
+    else
+        moe_shared_init_kernel<false><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(shared, sg, acc, T);
     check("moe_shared_init");
 }
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
@@ -4895,7 +5052,7 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 }
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
-                   void* stream) {
+                   void* stream, const float* in_sx, const float* in_sw) {
     if (T <= 0) return;
     if (dim < 64 || dim > 256) {
         std::fprintf(stderr, "prefill rms_rope_rows: dim %lld is outside 64..256\n", (long long) dim);
@@ -4908,25 +5065,45 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const strata::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const strata::kernels::RopeTab rt = strata::kernels::rope_table_for(scaling);
-    if (rt.cos != nullptr)
-        rms_rope_rows_kernel<true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
-            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
-    else
-        rms_rope_rows_kernel<false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
-            in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    const bool i32 = (in_sx != nullptr && in_sw != nullptr);
+    if (rt.cos != nullptr) {
+        if (i32)
+            rms_rope_rows_kernel<true, true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt, in_sx, in_sw);
+        else
+            rms_rope_rows_kernel<true, false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    } else {
+        if (i32)
+            rms_rope_rows_kernel<false, true><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt, in_sx, in_sw);
+        else
+            rms_rope_rows_kernel<false, false><<<(unsigned) (T * heads), 256, 0, (cudaStream_t) stream>>>(
+                in, in_ts, in_hs, out, out_ts, w, heads, dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+                k.ext_factor, k.attn_factor, strata::kernels::mrope_table(), rt);
+    }
     check("rms_rope_rows");
 }
-void split_q(const float* q_full, float* q, int64_t T, void* stream) {
+void split_q(const float* q_full, float* q, int64_t T, void* stream, const float* qf_sx, const float* qf_sw) {
     const int64_t n = CompiledQsaQueryRows::elements(T);
-    split_q_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
+    if (qf_sx != nullptr && qf_sw != nullptr)
+        split_q_kernel<true><<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n, qf_sx, qf_sw);
+    else
+        split_q_kernel<false><<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(q_full, q, n);
     check("split_q");
 }
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16,
+               const float* qf_sx, const float* qf_sw) {
     const int64_t n = CompiledQsaQueryRows::elements(T);
-    gate_attn_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, n,
-                                                                      CompiledQsaQueryRows::output_stride(ld16));
+    if (qf_sx != nullptr && qf_sw != nullptr)
+        gate_attn_kernel<true><<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(
+            attn, q_full, out16, n, CompiledQsaQueryRows::output_stride(ld16), qf_sx, qf_sw);
+    else
+        gate_attn_kernel<false><<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(
+            attn, q_full, out16, n, CompiledQsaQueryRows::output_stride(ld16));
     check("gate_attn");
 }
 

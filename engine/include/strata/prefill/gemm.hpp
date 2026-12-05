@@ -34,13 +34,28 @@ public:
     bool init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
                        std::string& err);
 
+    /// Deferred INT32->FP32 rescale metadata when STRATA_PF_DENSE_I8_FUSE fuses rescale into the consumer kernel.
+    /// `slot` selects the scale buffer:
+    ///   0: default (`i8_sx_`, `i8_sw_[0]`)
+    ///   1: alternate weight scales (`i8_sx_`, `i8_sw_[1]`) — e.g. paired gate/up sharing X (`ffn_gate_shexp` + `ffn_up_shexp`)
+    ///   2: saved row + weight scales (`i8_sx_qf_`, `i8_sw_[2]`) — survives intervening GEMMs (e.g. QSA `attn_q` `m.Qf`)
+    struct I8Deferred {
+        const float* sx = nullptr;
+        const float* sw = nullptr;
+        int slot = 0;
+        bool active() const { return sx != nullptr && sw != nullptr; }
+        void clear() { sx = nullptr; sw = nullptr; }
+    };
+
     /// Y[T, N] (fp32, row stride ldy) = X[T, K] (bf16, row-major) . W[N, K]^T (bf16, row-major).  `beta` = 1 adds.
     /// Below sm_80 (no BF16 tensor cores): Volta converts both to FP16 and runs the FP16 tensor-core GEMM (Turing with
     /// STRATA_BF16_TC=1), Pascal widens both to fp32 (cublasSgemm); see gemm.cu.
     /// `x_f16`: X holds, instead of BF16, the FP16 values the Turing tensor-core path would convert it to
     /// (prefill's xn16 with its f16img writers): that path skips the conversion; any other converts back.
+    /// When `defer_i32` is non-null and INT8 Tensor Core GEMM runs with STRATA_PF_DENSE_I8_FUSE active, `Y` is left in
+    /// INT32 and `*defer_i32` receives `(sx, sw)` for the consumer to rescale in registers.
     void bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
-              float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false);
+              float beta = 0.0f, int64_t ldx = 0, bool x_f16 = false, I8Deferred* defer_i32 = nullptr);
     /// true when bf16() runs its products through FP16 tensor cores here (Turing, STRATA_BF16_TC): where X may be FP16
     bool bf16_converts_x() const;
 
@@ -52,13 +67,6 @@ public:
     /// Y = X . W^T with both in FP16 (bits).
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
-
-    /// Deferred INT32->FP32 rescale metadata when STRATA_PF_DENSE_I8_FUSE fuses rescale into the consumer kernel.
-    struct I8Deferred {
-        const float* sx = nullptr;
-        const float* sw = nullptr;
-        bool active() const { return sx != nullptr && sw != nullptr; }
-    };
 
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
@@ -164,19 +172,22 @@ private:
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
     void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
     // STRATA_PF_DENSE_I8 (CUDA, opt-in): INT8 Tensor Core dense GEMM path (lazily allocated; 0 bytes when off).
+    static constexpr int kI8SwSlots = 3;
     int8_t* i8_x_ = nullptr;
     size_t i8_x_bytes_ = 0;
     float* i8_sx_ = nullptr;
     int64_t i8_sx_cap_ = 0;
-    float* i8_sw_ = nullptr;
-    int64_t i8_sw_cap_ = 0;
+    float* i8_sx_qf_ = nullptr;
+    int64_t i8_sx_qf_cap_ = 0;
+    float* i8_sw_[kI8SwSlots] = {};
+    int64_t i8_sw_cap_[kI8SwSlots] = {};
     bool i8_failed_ = false;
     const void* last_i8_x_ptr_ = nullptr;
     int64_t last_i8_x_T_ = 0;
     int64_t last_i8_x_K_ = 0;
     bool last_i8_x_bf16_ = false;
     bool i8_x_cache_armed_ = false;
-    bool ensure_i8_bufs(int64_t need_sw, int64_t need_sx);
+    bool ensure_i8_bufs(int64_t need_sw, int64_t need_sx, int sw_slot);
     /// Returns the number of leading rows [0, rows_done) completed via INT8 Tensor Core GEMM (0 = fallback full call).
     int64_t dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_src, float* Y, int64_t T,
                           int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx, I8Deferred* defer_i32 = nullptr);

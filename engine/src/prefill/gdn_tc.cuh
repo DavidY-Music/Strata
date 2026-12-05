@@ -59,12 +59,14 @@ static_assert(kTcScanSmemSplitNorm == 98832, "gdn_tc.cuh: the split + norm share
 // opt-in on sm_86/sm_89/sm_120: cp.async of chunk ch+1 overlaps the entire compute of chunk ch (and eliminates the
 // mid-chunk staging barrier).
 constexpr int GTC_VP16 = S + 8;   // f16 v rows: 272-B stride (16-B aligned for cp.async, conflict-free LDS.U16)
-template <bool NORM, bool H_F16 = false>
+template <bool NORM, bool H_F16 = false, bool Z_I32 = false>
 constexpr size_t kTcScanSmemNp1 =
     2 * (2 * GCH * GTC_KP * 2 + GCH * (H_F16 ? GTC_VP16 * 2 : GTC_VP * 4) + 2 * GCH * GTC_PP * 2 + GCH * 16) + 16 +
-    (NORM ? (size_t) GTC_CW * GCH * 4 : 0);
+    (NORM ? (size_t) GTC_CW * GCH * 4 : 0) +
+    ((NORM && Z_I32) ? (size_t) (S + GCH) * 4 : 0);
 static_assert(kTcScanSmemNp1<false> == 79888 && kTcScanSmemNp1<true> == 80912, "gdn_tc.cuh: the lean NP=1 shared-memory plan");
 static_assert(kTcScanSmemNp1<false, true> == 63504 && kTcScanSmemNp1<true, true> == 64528, "gdn_tc.cuh: the lean NP=1 FP16-hbuf shared-memory plan");
+static_assert(kTcScanSmemNp1<true, false, true> == 81552 && kTcScanSmemNp1<true, true, true> == 65168, "gdn_tc.cuh: the lean NP=1 Z_I32 shared-memory plan");
 // the prep's scratch for a super-block (gdn_tc_scratch, one a device, 60.3 MB; lean NP=1: 30.9 MB): the T images x 2^et as
 // [chunk][vh][2: hi, lo][GCH][GCH] f16 and their scales 2^-et as [chunk][vh], the token scalars as float4
 // [chunk][vh][GCH], the k and q images x 2^8 as [chunk][qh][4: k hi, k lo, q hi, q lo][GCH][S] and the P images x 2^8
@@ -958,6 +960,8 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
     float4* sc = reinterpret_cast<float4*>(ph + 2 * GCH * GTC_PP);      // [2][GCH]  token scalars
     float* ste = reinterpret_cast<float*>(sc + 2 * GCH);                // [2] (+2 pad = 16 B)  2^-et
     float* rss = ste + 4;                                               // NORM: [GTC_CW][GCH]  partial sums of squares
+    float* szw = rss + (NORM ? GTC_CW * GCH : 0);                       // NORM && Z_I32: [S]   z_sw for this vh
+    float* szx = szw + ((NORM && Z_I32) ? S : 0);                       // NORM && Z_I32: [GCH] z_sx for this chunk
     const int vh = blockIdx.x, qhd = vh % HK;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
     const size_t rs = (size_t) HV * S;
@@ -1012,6 +1016,9 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
     for (int j = 0; j < 16; ++j) {
         const float* p = state + (size_t) (8 * j + 2 * tig) * rs + (size_t) vh * S + c0 + gid;
         s[j][0] = p[0]; s[j][1] = p[rs]; s[j][2] = p[8]; s[j][3] = p[rs + 8];
+    }
+    if constexpr (NORM && Z_I32) {
+        if (tid < S) szw[tid] = __ldg(z_sw + (size_t) vh * S + tid);
     }
     stage(0, 0);
     const float out_scale = rsqrtf((float) S);
@@ -1090,32 +1097,19 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
         }
         gtc_prod_dt_np1<true>(dt, sD, bph, ot);
         if constexpr (NORM) {
-            float zr[4][4] = {}, gm2[2] = {};
+            uint32_t zraw[4][4];
+            float gm2[2];
             if constexpr (Z_I32) {
-                const float sw0 = __ldg(z_sw + (size_t) vh * S + c0 + gid);
-                const float sw1 = __ldg(z_sw + (size_t) vh * S + c0 + gid + 8);
-                const int32_t* zg_i = reinterpret_cast<const int32_t*>(zg);
-#pragma unroll
-                for (int nt = 0; nt < 4; ++nt)
-#pragma unroll
-                    for (int e = 0; e < 2; ++e) {
-                        const int t = 8 * nt + 2 * tig + e;
-                        if (t < n) {
-                            const float sx = __ldg(z_sx + c_t0 + t);
-                            const size_t base = (c_t0 + t) * rs + (size_t) vh * S + c0 + gid;
-                            zr[nt][e]     = static_cast<float>(zg_i[base])     * (sx * sw0);
-                            zr[nt][e + 2] = static_cast<float>(zg_i[base + 8]) * (sx * sw1);
-                        }
-                    }
-            } else {
-#pragma unroll
-                for (int nt = 0; nt < 4; ++nt)
-#pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        const int t = 8 * nt + 2 * tig + (q & 1);
-                        if (t < n) zr[nt][q] = zg[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)];
-                    }
+                if (tid < n) szx[tid] = __ldg(z_sx + c_t0 + tid);
             }
+            const uint32_t* zg_u = reinterpret_cast<const uint32_t*>(zg);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int t = 8 * nt + 2 * tig + (q & 1);
+                    if (t < n) zraw[nt][q] = zg_u[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)];
+                }
             gm2[0] = gamma[c0 + gid]; gm2[1] = gamma[c0 + gid + 8];
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt)
@@ -1132,6 +1126,11 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
                     if (gid == 0) rss[warp * GCH + 8 * nt + 2 * tig + e] = ps;
                 }
             __syncthreads();
+            float sw2[2];
+            if constexpr (Z_I32) {
+                sw2[0] = szw[c0 + gid];
+                sw2[1] = szw[c0 + gid + 8];
+            }
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
@@ -1142,10 +1141,17 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
 #pragma unroll
                     for (int w = 0; w < GTC_CW; ++w) ss += rss[w * GCH + t];
                     const float rn = rsqrtf(ss / (float) S + eps);
+                    float sx = 1.0f;
+                    if constexpr (Z_I32) sx = szx[t];
 #pragma unroll
                     for (int hc = 0; hc < 2; ++hc) {
                         const int col = c0 + gid + 8 * hc;
-                        const float zz = zr[nt][e + 2 * hc];
+                        float zz;
+                        if constexpr (Z_I32) {
+                            zz = static_cast<float>(static_cast<int32_t>(zraw[nt][e + 2 * hc])) * (sx * sw2[hc]);
+                        } else {
+                            zz = __uint_as_float(zraw[nt][e + 2 * hc]);
+                        }
                         const float v = ot[nt][e + 2 * hc] * rn * gm2[hc] * (1.0f / (1.0f + __expf(-zz)));
                         y16[(c_t0 + t) * ld16 + (size_t) vh * S + col] = __half_as_ushort(__float2half_rn(v));
                     }

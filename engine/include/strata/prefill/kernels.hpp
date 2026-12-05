@@ -131,7 +131,8 @@ void gdn_recurrence_state_only_ext(float* state, const float* h, const float* ga
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
+           const float* sx = nullptr, const float* sw = nullptr);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
@@ -139,7 +140,9 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
 /// the Volta prompt experts: SwiGLU of gate/up rows (gate first, or interleaved) to FP16, saturated like swiglu_interleaved
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream,
+                 const float* g_sx = nullptr, const float* g_sw = nullptr,
+                 const float* u_sx = nullptr, const float* u_sw = nullptr);
 /// CUDA (STRATA_PF_SG_DOT=1, opt-in): y[t] = sum_{d=0..N-1} bf16(x16[t, d]) * bf16(w16[d]) in FP32 accumulate
 /// (vectorized BF16 GEMV for the shared-expert scalar gate, replacing N=1 cublasGemmEx). Returns false elsewhere.
 bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream);
@@ -165,7 +168,8 @@ void moe_combine_bf16(const uint16_t* Dm16, const int32_t* slot, const float* w,
                       void* stream);
 /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): acc[t, :] = shared[t, :] * sigmoid(sg[t]) - the shared expert's
 /// part of moe_combine, written before the routed experts are known.
-void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream);
+void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream,
+                     const float* sh_sx = nullptr, const float* sh_sw = nullptr);
 /// Layer-major prefill: one expert group's rows added into the super-chunk's accumulator, per token in a fixed order
 /// (deterministic, no atomics): for each u < n_u, acc[u_tok[u], :] += sum_{j in [u_off[u], u_off[u+1])} u_w[j] *
 /// Dm[u_rows[j], :].  The sum runs in the group's row order, not moe_combine's k order (FP32 rounding only).
@@ -205,11 +209,13 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
 /// 64 dims at position pos0 + t.  `in` and `out` may be the same buffer.
 void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w, int64_t T,
                    int64_t heads, int64_t dim, float eps, int64_t pos0, const strata::kernels::RopeScaling& scaling,
-                   void* stream);
+                   void* stream, const float* in_sx = nullptr, const float* in_sw = nullptr);
 /// q_full [T, n_head, 2 * head_dim] (q | gate per head) -> q [T, n_head, head_dim]
-void split_q(const float* q_full, float* q, int64_t T, void* stream);
+void split_q(const float* q_full, float* q, int64_t T, void* stream,
+             const float* qf_sx = nullptr, const float* qf_sw = nullptr);
 /// out16[t, h, d] = fp16(attn[t, h, d] * sigmoid(q_full[t, h, head_dim + d])). ld16 = 0 selects packed rows.
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0,
+               const float* qf_sx = nullptr, const float* qf_sw = nullptr);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
 /// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.
