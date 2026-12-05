@@ -1039,6 +1039,14 @@ int dense_i8_mode() {
     return mode;
 }
 
+bool i8_fuse_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_DENSE_I8_FUSE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 bool dense_i8_eligible(int mode, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx) {
     if (mode == 0) return false;
     if (beta != 0.0f) return false;
@@ -1521,7 +1529,7 @@ void launch_i32_to_f32_rescale(float* Y, const float* sX, const float* sW, int64
 }  // namespace
 #endif
 
-bool Gemm::ensure_i8_bufs(int64_t need_sw) {
+bool Gemm::ensure_i8_bufs(int64_t need_sw, int64_t need_sx) {
 #if !defined(__HIPCC__)
     if (i8_failed_) return false;
     if (i8_x_ == nullptr) {
@@ -1544,12 +1552,18 @@ bool Gemm::ensure_i8_bufs(int64_t need_sw) {
             return false;
         }
         i8_x_bytes_ = x_bytes;
-        const int64_t sx_cap = 20480;   // >= 48 MiB / 2560 = 19,660 (covers 16384-token chunks in 1 slice)
+    }
+    if (need_sx > i8_sx_cap_) {
+        if (i8_sx_ != nullptr) {
+            (void) cudaStreamSynchronize((cudaStream_t) stream_);
+            cudaFree(i8_sx_);
+            i8_sx_ = nullptr;
+            i8_sx_cap_ = 0;
+            last_i8_x_ptr_ = nullptr;
+        }
+        const int64_t sx_cap = std::max<int64_t>(20480, need_sx);   // covers 16384+ tokens across 1 or multiple slices
         if (cudaMalloc((void**) &i8_sx_, (size_t) sx_cap * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
-            cudaFree(i8_x_);
-            i8_x_ = nullptr;
-            i8_x_bytes_ = 0;
             i8_failed_ = true;
             return false;
         }
@@ -1572,14 +1586,25 @@ bool Gemm::ensure_i8_bufs(int64_t need_sw) {
     }
     return true;
 #else
-    (void) need_sw;
+    (void) need_sw; (void) need_sx;
     return false;
 #endif
 }
 
-int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_src, float* Y, int64_t T,
-                            int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx) {
+void Gemm::materialize_i32(float* Y, const I8Deferred& d, int64_t T, int64_t N, int64_t ldy) {
 #if !defined(__HIPCC__)
+    if (!d.active() || T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    launch_i32_to_f32_rescale(Y, d.sx, d.sw, T, N, ldy, (cudaStream_t) stream_);
+#else
+    (void) Y; (void) d; (void) T; (void) N; (void) ldy;
+#endif
+}
+
+int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_src, float* Y, int64_t T,
+                            int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx, I8Deferred* defer_i32) {
+#if !defined(__HIPCC__)
+    if (defer_i32 != nullptr) *defer_i32 = {};
     const int mode = dense_i8_mode();
     if (!dense_i8_eligible(mode, T, N, K, ldy, beta, ldx)) return 0;
     if (scratch_ == nullptr || W_src == nullptr || X == nullptr || Y == nullptr) return 0;
@@ -1603,7 +1628,7 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
     const size_t f16_off_bytes = ((size_t) w_bytes + 31u) & ~(size_t) 31u;
     if (!direct_w && (int64_t) (f16_off_bytes + (size_t) w_bytes * 2u) > scratch_bytes) return 0;
 
-    if (!ensure_i8_bufs(N)) return 0;
+    if (!ensure_i8_bufs(N, T)) return 0;
 
     int64_t max_t = (int64_t) (i8_x_bytes_ / (size_t) K);
     if (max_t > i8_sx_cap_) max_t = i8_sx_cap_;
@@ -1655,6 +1680,7 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
                        last_i8_x_bf16_ == x_bf16;
     if (!single_slice) last_i8_x_ptr_ = nullptr;
 
+    const bool want_defer = (defer_i32 != nullptr) && i8_fuse_on() && (T <= i8_sx_cap_);
     const int32_t alpha_i32 = 1;
     const int32_t beta_i32 = 0;
     int64_t rows_done = 0;
@@ -1664,9 +1690,9 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
         if (!x_hit) {
             const uint16_t* const x_src = X + t0 * K;
             if (x_bf16) {
-                launch_quant_16_to_i8<true>(x_src, i8_x_, i8_sx_, n_rows, K, st_cuda);
+                launch_quant_16_to_i8<true>(x_src, i8_x_, i8_sx_ + t0, n_rows, K, st_cuda);
             } else {
-                launch_quant_16_to_i8<false>(x_src, i8_x_, i8_sx_, n_rows, K, st_cuda);
+                launch_quant_16_to_i8<false>(x_src, i8_x_, i8_sx_ + t0, n_rows, K, st_cuda);
             }
         }
         const cublasStatus_t cst = cublasGemmEx(
@@ -1679,6 +1705,9 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
             reinterpret_cast<int32_t*>(Y + t0 * ldy), CUDA_R_32I, (int) ldy,
             CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
         if (cst != CUBLAS_STATUS_SUCCESS) {
+            if (want_defer && rows_done > 0) {
+                launch_i32_to_f32_rescale(Y, i8_sx_, sw, rows_done, N, ldy, st_cuda);
+            }
             last_i8_x_ptr_ = nullptr;
             break;
         }
@@ -1686,8 +1715,19 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
         if (!logged.exchange(true)) {
             std::fprintf(stderr, "prefill gemm: INT8 Tensor Core dense GEMMs on (STRATA_PF_DENSE_I8=%d)\n", mode);
         }
-        launch_i32_to_f32_rescale(Y + t0 * ldy, i8_sx_, sw, n_rows, N, ldy, st_cuda);
+        if (!want_defer) {
+            launch_i32_to_f32_rescale(Y + t0 * ldy, i8_sx_ + t0, sw, n_rows, N, ldy, st_cuda);
+        }
         rows_done = t0 + n_rows;
+    }
+
+    if (want_defer && rows_done == T) {
+        defer_i32->sx = i8_sx_;
+        defer_i32->sw = sw;
+        static std::atomic<bool> fuse_logged{false};
+        if (!fuse_logged.exchange(true)) {
+            std::fprintf(stderr, "prefill gemm: fused INT32->FP32 rescale on (STRATA_PF_DENSE_I8_FUSE=1)\n");
+        }
     }
 
     if (single_slice && rows_done == T && i8_x_cache_armed_) {
@@ -1702,6 +1742,7 @@ int64_t Gemm::dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const
     }
     return rows_done;
 #else
+    if (defer_i32 != nullptr) *defer_i32 = {};
     (void) X; (void) x_bf16; (void) ggml_type; (void) W_src; (void) Y;
     (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) ldx;
     return 0;
@@ -2188,7 +2229,8 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
+                  int64_t ldy, float beta, int64_t ldx, I8Deferred* defer_i32) {
+    if (defer_i32 != nullptr) *defer_i32 = {};
 #ifdef STRATA_USE_HIP
     // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -2227,7 +2269,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // than ending the engine.
         const uint16_t* Xu = unpad_x(X, T, K, ldx);
         if (Xu != nullptr) {
-            native(Xu, ggml_type, W_blocks, Y, T, N, K, ldy, beta, 0);
+            native(Xu, ggml_type, W_blocks, Y, T, N, K, ldy, beta, 0, defer_i32);
             return;
         }
         std::fprintf(stderr, "prefill gemm: a padded X (ldx %lld, K %lld) has no path on this card and could not be "
@@ -2288,7 +2330,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #if !defined(__HIPCC__)
     {
         const int64_t ldy_eff = ldy > 0 ? ldy : N;
-        const int64_t done = dense_i8_gemm(X, false, ggml_type, W_blocks, Y, T, N, K, ldy_eff, beta, ldx);
+        const int64_t done = dense_i8_gemm(X, false, ggml_type, W_blocks, Y, T, N, K, ldy_eff, beta, ldx, defer_i32);
         if (done >= T) return;
         if (done > 0) {
             X += done * K;

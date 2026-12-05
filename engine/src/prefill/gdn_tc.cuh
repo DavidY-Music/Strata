@@ -937,13 +937,14 @@ __global__ void __launch_bounds__(256) gdn_tc_prep_np1_kernel(const float* __res
     if (i == 0) te[(int64_t) ch * HV + vh] = gtc_pow2(-et);
 }
 
-template <bool NORM, bool H_F16 = false>
+template <bool NORM, bool H_F16 = false, bool Z_I32 = false>
 __global__ void __launch_bounds__(GTC_CW * 32, 1)
 gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, const uint16_t* __restrict__ tig_,
                        const float* __restrict__ teg, const float4* __restrict__ scg, const uint16_t* __restrict__ kqg,
                        const uint16_t* __restrict__ pig, float* __restrict__ oc_out, int64_t t0, int nch, int64_t T,
                        const float* __restrict__ zg = nullptr, const float* __restrict__ gamma = nullptr, float eps = 0.0f,
-                       uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0) {
+                       uint16_t* __restrict__ y16 = nullptr, int64_t ld16 = 0,
+                       const float* __restrict__ z_sx = nullptr, const float* __restrict__ z_sw = nullptr) {
     constexpr int NT = GTC_CW * 32;
     extern __shared__ __align__(16) unsigned char gtc_sm[];
     uint16_t* kh = reinterpret_cast<uint16_t*>(gtc_sm);                 // [2][GCH][GTC_KP]  k hi x 2^8
@@ -1090,13 +1091,31 @@ gdn_tc_scan_np1_kernel(float* __restrict__ state, const float* __restrict__ h, c
         gtc_prod_dt_np1<true>(dt, sD, bph, ot);
         if constexpr (NORM) {
             float zr[4][4] = {}, gm2[2] = {};
+            if constexpr (Z_I32) {
+                const float sw0 = __ldg(z_sw + (size_t) vh * S + c0 + gid);
+                const float sw1 = __ldg(z_sw + (size_t) vh * S + c0 + gid + 8);
+                const int32_t* zg_i = reinterpret_cast<const int32_t*>(zg);
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt)
+                for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const int t = 8 * nt + 2 * tig + (q & 1);
-                    if (t < n) zr[nt][q] = zg[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)];
-                }
+                    for (int e = 0; e < 2; ++e) {
+                        const int t = 8 * nt + 2 * tig + e;
+                        if (t < n) {
+                            const float sx = __ldg(z_sx + c_t0 + t);
+                            const size_t base = (c_t0 + t) * rs + (size_t) vh * S + c0 + gid;
+                            zr[nt][e]     = static_cast<float>(zg_i[base])     * (sx * sw0);
+                            zr[nt][e + 2] = static_cast<float>(zg_i[base + 8]) * (sx * sw1);
+                        }
+                    }
+            } else {
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int t = 8 * nt + 2 * tig + (q & 1);
+                        if (t < n) zr[nt][q] = zg[(c_t0 + t) * rs + (size_t) vh * S + c0 + gid + 8 * (q >> 1)];
+                    }
+            }
             gm2[0] = gamma[c0 + gid]; gm2[1] = gamma[c0 + gid + 8];
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt)

@@ -4309,10 +4309,10 @@ struct ColdTrace {
 };
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, Gemm::I8Deferred* defer_i32 = nullptr) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, defer_i32);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
@@ -5707,6 +5707,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     core::NativeDense::hc_bf16_release(m.cs, 1, 0);
                 }
                 bool combine_deferred = false;
+                Gemm::I8Deferred bo_i32;
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
                     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
@@ -5723,7 +5724,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
 #endif
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                    Gemm::I8Deferred qkv_i32;
+                    bool want_qkv_i32 = true;
+#ifdef STRATA_WITH_LOOP
+                    if (loop_on) want_qkv_i32 = false;
+#endif
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+                    want_qkv_i32 = false;
+#endif
+                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0,
+                                     want_qkv_i32 ? &qkv_i32 : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.qkv, (int) C, pass, l, strata::kernels::LoopTarget::kGdnQkv, (int) T, m.cs);
 #endif
@@ -5759,12 +5769,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs, qkv_i32.sx, qkv_i32.sw);
+                    Gemm::I8Deferred z_i32;
 #if !defined(STRATA_USE_HIP)
                     // CUDA: run attn_gate after gdn_conv (m.qkv is dead now), allowing m.z to alias m.qkv when GDN_TC fused norm is active
                     if (!kva_state_only || kva_gdn_norm) {
                         pt.mark(kPfGdn, cs);
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                        bool want_z_i32 = false;
+#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+                        want_z_i32 = gdn_z_i32_ready(T);
+#endif
+#ifdef STRATA_WITH_LOOP
+                        if (loop_on) want_z_i32 = false;
+#endif
+                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0,
+                                         want_z_i32 ? &z_i32 : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.z, (int) ZV, pass, l, strata::kernels::LoopTarget::kGdnZ, (int) T, m.cs);
 #endif
@@ -5781,24 +5800,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
                         gdn_recurrence_ext(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h,
-                                           T, m.cs, ld_y, m.gdn_tc_buf, m.gdn_tc_bytes);
+                                           T, m.cs, ld_y, m.gdn_tc_buf, m.gdn_tc_bytes, z_i32.sx, z_i32.sw);
 #else
+                        (void) z_i32;
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
 #endif
                     }
                     m.gemm.invalidate_i8_x();
                     pt.mark(kPfGdnOut, cs);
-#ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
-#else
-                    if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
+                        bool want_bo_i32 = true;
+#ifdef STRATA_WITH_LOOP
+                        if (loop_on) want_bo_i32 = false;
 #endif
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+                        want_bo_i32 = false;
+#endif
+                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y,
+                                         want_bo_i32 ? &bo_i32 : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
-                    }
 #endif
+                    }
                     ++gdn_index;
                     if (kva_state_only) {
                         // the layer consumed no expert: its stream entries must still be released, or the issuer
@@ -6219,7 +6243,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     m.gemm.invalidate_i8_x();
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                    bool want_bo_i32 = true;
+#ifdef STRATA_WITH_LOOP
+                    if (loop_on) want_bo_i32 = false;
+#endif
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+                    want_bo_i32 = false;
+#endif
+                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a,
+                                     want_bo_i32 ? &bo_i32 : nullptr)) return false;
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
 #endif
@@ -8444,6 +8476,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 if (wnn && cv_fused) {
+                    if (bo_i32.active()) {
+                        m.gemm.materialize_i32(m.bo, bo_i32, T, N, N);
+                        bo_i32 = {};
+                    }
                     // STRATA_CVEC_FUSE_CHECK=N: on the first N fused writes, also run the three-kernel path on a copy
                     // of R and report whether R, the row scales and the BF16 image are bit-identical
                     static int checks = [] { const char* e = std::getenv("STRATA_CVEC_FUSE_CHECK"); return e ? std::atoi(e) : 0; }();
@@ -8502,18 +8538,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     } else if (fuse_inj) {
                         gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16,
-                                                T, m.cs, ldx, (const uint16_t*) win->data, inj_alt);
+                                                T, m.cs, ldx, (const uint16_t*) win->data, inj_alt, bo_i32.sx, bo_i32.sw);
                         inj_ready = true;
                     } else
 #endif
                     {
                         gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
-                                         m.xn16_lo, ldx, xf16);
+                                         m.xn16_lo, ldx, xf16, bo_i32.sx, bo_i32.sw);
                         inj_ready = false;
                     }
                     normed = true;
                 } else {
-                    gr_write(m.R, m.bo, inj_cur, HC, T, m.cs);
+                    gr_write(m.R, m.bo, inj_cur, HC, T, m.cs, bo_i32.sx, bo_i32.sw);
                     inj_ready = false;
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
@@ -10192,6 +10228,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
                     }
+                    Gemm::I8Deferred bo_i32;
                     if (half == 0 && !core::is_qsa_layer(g, l)) {
                         // ======================= GDN (run_impl's) =======================
                         const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
@@ -10203,7 +10240,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfGdn, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                        Gemm::I8Deferred qkv_i32;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, &qkv_i32)) return false;
+#else
                         if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+#endif
 #if defined(STRATA_USE_HIP)
                         if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
 #endif
@@ -10216,23 +10258,34 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0);
 #endif
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
+                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs, qkv_i32.sx, qkv_i32.sw);
+                        Gemm::I8Deferred z_i32;
 #if !defined(STRATA_USE_HIP)
                         pt.mark(kPfGdn, cs);
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                        bool want_z_i32 = false;
+#if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
+                        want_z_i32 = gdn_z_i32_ready(T);
+#endif
+                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0,
+                                         want_z_i32 ? &z_i32 : nullptr)) return false;
 #endif
                         pt.mark(kPfGdnRec, cs);
                         if (!fused_gdn) {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
                             gdn_recurrence_ext(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y,
-                                               m.y_h, T, cs, 0, m.gdn_tc_buf, m.gdn_tc_bytes);
+                                               m.y_h, T, cs, 0, m.gdn_tc_buf, m.gdn_tc_bytes, z_i32.sx, z_i32.sw);
 #else
+                            (void) z_i32;
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
 #endif
                         }
                         m.gemm.invalidate_i8_x();
                         pt.mark(kPfGdnOut, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, &bo_i32)) return false;
+#else
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+#endif
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
@@ -10370,7 +10423,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
                         m.gemm.invalidate_i8_x();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, &bo_i32)) return false;
+#else
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
+#endif
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========
@@ -10402,10 +10459,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     if (wnn) {
                         gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
-                                         m.xn16_lo);
+                                         m.xn16_lo, 0, false, bo_i32.sx, bo_i32.sw);
                         normed = true;
                     } else {
-                        gr_write(m.R, m.bo, m.inj, HC, T, cs);
+                        gr_write(m.R, m.bo, m.inj, HC, T, cs, bo_i32.sx, bo_i32.sw);
                     }
                 }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done

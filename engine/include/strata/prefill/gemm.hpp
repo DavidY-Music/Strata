@@ -53,12 +53,24 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
+    /// Deferred INT32->FP32 rescale metadata when STRATA_PF_DENSE_I8_FUSE fuses rescale into the consumer kernel.
+    struct I8Deferred {
+        const float* sx = nullptr;
+        const float* sw = nullptr;
+        bool active() const { return sx != nullptr && sw != nullptr; }
+    };
+
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.  `ldx` (> K) is
     /// X's padded row stride, taken only by STRATA_PF_PAD's path (0 = K).
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: STRATA_DENSE_MMQ=1).
+    /// When `defer_i32` is non-null and INT8 Tensor Core GEMM runs with STRATA_PF_DENSE_I8_FUSE active, `Y` is left in
+    /// INT32 and `*defer_i32` receives the row/col scales `(sx, sw)` for the immediate consumer to rescale in registers.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, I8Deferred* defer_i32 = nullptr);
+
+    /// Materialize a deferred INT32->FP32 rescale in place on `Y` (fallback if a consumer cannot read INT32 directly).
+    void materialize_i32(float* Y, const I8Deferred& d, int64_t T, int64_t N, int64_t ldy = 0);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
@@ -164,10 +176,10 @@ private:
     int64_t last_i8_x_K_ = 0;
     bool last_i8_x_bf16_ = false;
     bool i8_x_cache_armed_ = false;
-    bool ensure_i8_bufs(int64_t need_sw);
+    bool ensure_i8_bufs(int64_t need_sw, int64_t need_sx);
     /// Returns the number of leading rows [0, rows_done) completed via INT8 Tensor Core GEMM (0 = fallback full call).
     int64_t dense_i8_gemm(const uint16_t* X, bool x_bf16, int ggml_type, const void* W_src, float* Y, int64_t T,
-                          int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx);
+                          int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx, I8Deferred* defer_i32 = nullptr);
 };
 
 /// Pascal, opt-in: Gemm::f16's large dense shapes as cublasSgemm on FP32 copies (gemm.cu; bitwise the FP16 call's

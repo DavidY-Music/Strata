@@ -40,12 +40,14 @@ bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* x
 bool gr_hcdown_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* w_down, uint16_t* lo16, int64_t T, void* stream);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
-                      int64_t ldx = 0, bool f16img = false);
+                      int64_t ldx = 0, bool f16img = false,
+                      const float* bo_sx = nullptr, const float* bo_sw = nullptr);
 /// Fused gr_write_norm_rs + next half's hc_inject projection ([T, D] BF16 xn16 x [HC, D]^T BF16 w_inj_next -> [T, HC]
 /// FP32 inj_out): avoids re-reading xn16 from DRAM for the tiny 4-output inject GEMM. `inj_out` must not alias `inj`.
 void gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx,
-                             const uint16_t* w_inj_next, float* inj_out);
+                             const uint16_t* w_inj_next, float* inj_out,
+                             const float* bo_sx = nullptr, const float* bo_sw = nullptr);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): 1-block-per-token fused moe_combine_bf16 + gr_write_norm_rs[_inject].
 /// Computes bo in registers (eliminating m.bo DRAM write/read) and stores inj_out directly (no memset, no atomicAdd).
 void gr_combine_bf16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
@@ -75,7 +77,8 @@ bool f16_range_read(float& max_abs, unsigned long long& over, bool reset);
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
-void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
+void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream,
+              const float* bo_sx = nullptr, const float* bo_sw = nullptr);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
@@ -84,7 +87,8 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
-void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
+void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream,
+              const float* qkv_sx = nullptr, const float* qkv_sw = nullptr);
 /// The recurrence over the chunk, state in registers; y16[t] = rmsnorm(o) * gamma * sigmoid(z) in FP16 (what the
 /// out projection reads); y is FP32 scratch.
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
@@ -114,11 +118,14 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
 /// CUDA: returns the minimum chunk size T (128) for which gdn_recurrence is guaranteed to run the split tensor-core
 /// scan with fused output norm (writing y16 directly without touching FP32 `y`), or 0 when not active.
 int64_t gdn_tc_fused_norm_min_t();
+/// CUDA: returns true when gdn_recurrence_ext is guaranteed to consume deferred INT32 `z` directly via fused rescale.
+bool gdn_z_i32_ready(int64_t T);
 /// CUDA: gdn_recurrence / gdn_recurrence_state_only borrowing `ext_scratch` (`ext_bytes` bytes, 16-B aligned) for the
 /// tensor-core prep/scan scratch when large enough, avoiding a permanent cudaMalloc.
 void gdn_recurrence_ext(float* state, const float* h, const float* gate, const float* beta, const float* z,
                         const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream,
-                        int64_t ld16, void* ext_scratch, size_t ext_bytes);
+                        int64_t ld16, void* ext_scratch, size_t ext_bytes,
+                        const float* z_sx = nullptr, const float* z_sw = nullptr);
 void gdn_recurrence_state_only_ext(float* state, const float* h, const float* gate, const float* beta, float* y,
                                    int64_t T, void* stream, void* ext_scratch, size_t ext_bytes);
 
