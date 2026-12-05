@@ -34,6 +34,10 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 /// R * rs * w_norm from FP32 R (halves epilogue DRAM read traffic). Returns false elsewhere.
 bool gr_upmix_xn16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* xn16, int64_t ldx,
                    float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream);
+/// CUDA (STRATA_PF_HCDOWN_SILU=1, opt-in): fused hyper-connection down projection + scaled SiLU epilogue:
+/// lo16[t, n] = bf16(silu((sum_k xn16[t, k] * w_down[n, k]) / hc)). Writes lo16 directly, skipping FP32 lo
+/// and gr_silu. Returns false on unsupported devices / shapes / alignment.
+bool gr_hcdown_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* w_down, uint16_t* lo16, int64_t T, void* stream);
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
@@ -129,6 +133,9 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
 void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
+/// CUDA (STRATA_PF_SG_DOT=1, opt-in): y[t] = sum_{d=0..N-1} bf16(x16[t, d]) * bf16(w16[d]) in FP32 accumulate
+/// (vectorized BF16 GEMV for the shared-expert scalar gate, replacing N=1 cublasGemmEx). Returns false elsewhere.
+bool bf16_dot_rows(const uint16_t* x16, const uint16_t* w16, float* y, int64_t T, void* stream);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);

@@ -201,29 +201,40 @@ __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #endif
 }
+__device__ __forceinline__ void mma_tf32_s(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                           uint32_t b0, uint32_t b1) {
+#if !STRATA_SEL_SM80
+    __trap();
+#else
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
 
 constexpr int TC2_ITER = 8;               // 32-block tiles per CTA for v2 (256 blocks per CTA; q_idx loaded once)
 
 union SmemTcV2 {
     uint2 sK[TC_NB][IDX_DIM];                  // 32,768 B (3xTF32): {bh, bl} XOR-swizzled by (row & 3) << 2
     float sQ[TC_QT][IDX_HEADS * IDX_DIM];      // 32,768 B (init only): coalesced q_idx staging
-    float red[IDX_HEADS][TC_QT][TC_NB + 1];    //  8,448 B (epilogue): per-head ReLU partial scores
+    float red[IDX_HEADS][TC_QT][TC_NB + 8];    // 10,240 B (epilogue): per-head ReLU partial scores (stride 40: 0-way STS.64)
 };
 union SmemTcV2S1 {
     uint32_t sK1[TC_NB][IDX_DIM];              // 16,384 B (1xTF32): bh XOR-swizzled by (row & 7) << 2
-    float red[IDX_HEADS][TC_QT][TC_NB + 1];    //  8,448 B (epilogue): per-head ReLU partial scores
+    float red[IDX_HEADS][TC_QT][TC_NB + 8];    // 10,240 B (epilogue): per-head ReLU partial scores (stride 40: 0-way STS.64)
 };
 
 // V2 tensor-core block scorer (sm_80+, default ON, opt-out STRATA_SELECT_TC_V2=0):
 //   - SINGLE_TF32=false (default): exact 3xTF32 arithmetic of block_scores_tc_kernel, bit-for-bit identical scores:
 //     (1) early CTA exit before loading q_idx when the CTA's first block >= hi_nbid;
-//     (2) 1 warp = 1 indexer head (h = warp) holding its 16-query slice in registers (0 sQ LDS, 4x fewer Q cvt.rna.tf32
-//         since each (ah, al) feeds all 4 n8 tiles = 12 MMAs);
+//     (2) 1 warp = 1 indexer head (h = warp) holding its 16-query slice in registers (fully unrolled K loop -> STACK:0,
+//         0 sQ LDS, 4x fewer Q cvt.rna.tf32 since each (ah, al) feeds all 4 n8 tiles = 12 MMAs);
 //     (3) pre-split uint2 sK[32][128] = {bh, bl} XOR-swizzled (0-way bank conflicts on LDS.64, 4x fewer K cvt.rna.tf32,
 //         red aliases sK -> 32.8 KB SMEM -> 3 blocks/SM on sm_89 vs 2 blocks/SM);
 //     (4) grid (qtiles, btiles) with TC2_ITER=8 so concurrent CTAs share the same key blocks in L2;
-//     (5) 100% coalesced 128-byte output stores (32 consecutive blocks per warp).
-//   - SINGLE_TF32=true (opt-in STRATA_SELECT_TF32_1X=1): single-pass TF32 (ah * bh only, 16.4 KB SMEM, 3x fewer MMAs).
+//     (5) 0-way STS.64 epilogue + 100% coalesced 128-byte output stores (32 consecutive blocks per warp).
+//   - SINGLE_TF32=true (opt-in STRATA_SELECT_TF32_1X=1): single-pass TF32 (ah * bh only, 16.4 KB SMEM, STACK:0, 4 blocks/SM).
 template <bool SINGLE_TF32 = false>
 __global__ void __launch_bounds__(128, SINGLE_TF32 ? 4 : 3)
 block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
@@ -244,6 +255,7 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
 #pragma unroll
     for (int i = 0; i < TC_QT; ++i) hi_nbid = max(hi_nbid, s_nbid[i]);
     if (b_first >= reach || b_first >= hi_nbid) return;   // CTA-uniform early exit: skip q_idx load on empty upper triangle
+    const int64_t b_lim = (int64_t) hi_nbid < max_blocks ? (int64_t) hi_nbid : max_blocks;
 
     uint32_t ah1[SINGLE_TF32 ? 16 : 1][4];
     float qv[SINGLE_TF32 ? 1 : 16][4];
@@ -280,11 +292,11 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
         const int64_t b0 = ((int64_t) blockIdx.y * TC2_ITER + it) * TC_NB;
         if (b0 >= reach || b0 >= hi_nbid) break;
         __syncthreads();                              // previous tile's red (or init's sQ) reads are done
+#pragma unroll
         for (int i = t; i < TC_NB * (IDX_DIM / 4); i += 128) {
             const int r = i >> 5, c = i & 31;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi_nbid && b0 + r < max_blocks)
-                v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+            if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
             if constexpr (SINGLE_TF32) {
                 const int c_swz = (c ^ (r & 7)) * 4;
                 *reinterpret_cast<uint4*>(&U.sK1[r][c_swz]) =
@@ -294,47 +306,47 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
                 const uint32_t h0 = tf32_hi(v.x), h1 = tf32_hi(v.y), h2 = tf32_hi(v.z), h3 = tf32_hi(v.w);
                 const uint32_t l0 = tf32_hi(v.x - __uint_as_float(h0)), l1 = tf32_hi(v.y - __uint_as_float(h1));
                 const uint32_t l2 = tf32_hi(v.z - __uint_as_float(h2)), l3 = tf32_hi(v.w - __uint_as_float(h3));
-                uint2* dst = &U.sK[r][c_swz];
-                dst[0] = make_uint2(h0, l0);
-                dst[1] = make_uint2(h1, l1);
-                dst[2] = make_uint2(h2, l2);
-                dst[3] = make_uint2(h3, l3);
+                uint4* dst4 = reinterpret_cast<uint4*>(&U.sK[r][c_swz]);
+                dst4[0] = make_uint4(h0, l0, h1, l1);
+                dst4[1] = make_uint4(h2, l2, h3, l3);
             }
         }
         __syncthreads();
         float acc[4][4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
-#pragma unroll 4
-        for (int s = 0; s < 16; ++s) {
-            if constexpr (SINGLE_TF32) {
+        // Full unroll on SINGLE_TF32 keeps ah1[16][4] 100% in registers (REG:128 STACK:0, 4 blk/SM);
+        // unroll 4 on !SINGLE_TF32 avoids excessive live register pressure while preserving 3 blk/SM.
+        if constexpr (SINGLE_TF32) {
+#pragma unroll
+            for (int s = 0; s < 16; ++s) {
                 const int swz = gid << 2;
                 const int c0 = (8 * s + tig) ^ swz, c1 = (8 * s + 4 + tig) ^ swz;
+                const uint32_t a0 = ah1[s][0], a1 = ah1[s][1], a2 = ah1[s][2], a3 = ah1[s][3];
 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     const uint32_t* kr = &U.sK1[n * 8 + gid][0];
-                    const uint32_t b[2] = {kr[c0], kr[c1]};
-                    mma_tf32(acc[n], ah1[s], b);
+                    mma_tf32_s(acc[n], a0, a1, a2, a3, kr[c0], kr[c1]);
                 }
-            } else {
-                uint32_t ah_s[4], al_s[4];
-                ah_s[0] = tf32_hi(qv[s][0]); ah_s[1] = tf32_hi(qv[s][1]);
-                ah_s[2] = tf32_hi(qv[s][2]); ah_s[3] = tf32_hi(qv[s][3]);
-                al_s[0] = tf32_hi(qv[s][0] - __uint_as_float(ah_s[0]));
-                al_s[1] = tf32_hi(qv[s][1] - __uint_as_float(ah_s[1]));
-                al_s[2] = tf32_hi(qv[s][2] - __uint_as_float(ah_s[2]));
-                al_s[3] = tf32_hi(qv[s][3] - __uint_as_float(ah_s[3]));
+            }
+        } else {
+#pragma unroll 4
+            for (int s = 0; s < 16; ++s) {
+                const float q0s = qv[s][0], q1s = qv[s][1], q2s = qv[s][2], q3s = qv[s][3];
+                const uint32_t ah0 = tf32_hi(q0s), ah1s = tf32_hi(q1s), ah2 = tf32_hi(q2s), ah3 = tf32_hi(q3s);
+                const uint32_t al0 = tf32_hi(q0s - __uint_as_float(ah0));
+                const uint32_t al1 = tf32_hi(q1s - __uint_as_float(ah1s));
+                const uint32_t al2 = tf32_hi(q2s - __uint_as_float(ah2));
+                const uint32_t al3 = tf32_hi(q3s - __uint_as_float(ah3));
                 const int swz = (gid & 3) << 2;
                 const int c0 = (8 * s + tig) ^ swz, c1 = (8 * s + 4 + tig) ^ swz;
 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
                     const uint2* kr = &U.sK[n * 8 + gid][0];
                     const uint2 k0 = kr[c0], k1 = kr[c1];
-                    const uint32_t bh[2] = {k0.x, k1.x};
-                    const uint32_t bl[2] = {k0.y, k1.y};
-                    mma_tf32(acc[n], al_s, bh);
-                    mma_tf32(acc[n], ah_s, bl);
-                    mma_tf32(acc[n], ah_s, bh);
+                    mma_tf32_s(acc[n], al0, al1, al2, al3, k0.x, k1.x);
+                    mma_tf32_s(acc[n], ah0, ah1s, ah2, ah3, k0.y, k1.y);
+                    mma_tf32_s(acc[n], ah0, ah1s, ah2, ah3, k0.x, k1.x);
                 }
             }
         }
@@ -342,10 +354,10 @@ block_scores_tc_v2_kernel(const float* __restrict__ pooled, const float* __restr
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
             const int c = n * 8 + 2 * tig;
-            U.red[h][gid][c] = acc[n][0] > 0.0f ? acc[n][0] : 0.0f;
-            U.red[h][gid][c + 1] = acc[n][1] > 0.0f ? acc[n][1] : 0.0f;
-            U.red[h][gid + 8][c] = acc[n][2] > 0.0f ? acc[n][2] : 0.0f;
-            U.red[h][gid + 8][c + 1] = acc[n][3] > 0.0f ? acc[n][3] : 0.0f;
+            *reinterpret_cast<float2*>(&U.red[h][gid][c]) =
+                make_float2(fmaxf(acc[n][0], 0.0f), fmaxf(acc[n][1], 0.0f));
+            *reinterpret_cast<float2*>(&U.red[h][gid + 8][c]) =
+                make_float2(fmaxf(acc[n][2], 0.0f), fmaxf(acc[n][3], 0.0f));
         }
         __syncthreads();
         for (int e = t; e < TC_QT * TC_NB; e += 128) {
@@ -890,17 +902,18 @@ __global__ void __launch_bounds__(NT, MIN_BLK) block_topk_reg_kernel(const float
         return;
     }
     const float* sc = scores + qi * max_blocks;
-    const int nb = n_bid + 1;
     const int w_tail = n_kv - n_bid * R;
-    const int per = (nb + NT - 1) / NT;               // <= PER (the caller checks)
+    const int nb_valid = w_tail > 0 ? (n_bid + 1) : n_bid;
+    const int per = (nb_valid + NT - 1) / NT;         // <= PER (the caller checks)
     const int w0 = warp * (32 * per);
-    const int w1 = (w0 + 32 * per < nb) ? (w0 + 32 * per) : nb;
+    const int w1 = (w0 + 32 * per < nb_valid) ? (w0 + 32 * per) : nb_valid;
+    const int b0 = w0 + lane;
     // Coalesced warp-striped load: warp w owns contiguous [w0, w1); row j reads 32 consecutive blocks w0 + 32*j + lane
     uint32_t key[PER];
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
         if (w0 + j * 32 >= w1) break;
-        const int b = w0 + j * 32 + lane;
+        const int b = b0 + j * 32;
         key[j] = (b < w1) ? order_key(sc[b]) : 0u;
     }
     uint32_t prefix = 0;
@@ -912,31 +925,24 @@ __global__ void __launch_bounds__(NT, MIN_BLK) block_topk_reg_kernel(const float
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
             if (w0 + j * 32 >= w1) break;
-            const int b = w0 + j * 32 + lane;
-            const int w = b < w1 ? (b < n_bid ? R : w_tail) : 0;
+            const int b = b0 + j * 32;
 #if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
-            const int bin = (w > 0 && (key[j] & hi_mask) == (prefix & hi_mask)) ? (int) ((key[j] >> shift) & 255u) : -1;
+            const int bin = (b < w1 && (key[j] & hi_mask) == prefix) ? (int) ((key[j] >> shift) & 255u) : -1;
             const unsigned same = __match_any_sync(0xffffffffu, bin);
             if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hist[warp][bin], __popc(same) * R);
             if (bin >= 0 && b == n_bid) atomicAdd(&hist[warp][bin], w_tail - R);
 #else
-            if (w > 0 && (key[j] & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(key[j] >> shift) & 255u], w);
+            const int w = b < w1 ? (b < n_bid ? R : w_tail) : 0;
+            if (w > 0 && (key[j] & hi_mask) == prefix) atomicAdd(&hist[warp][(key[j] >> shift) & 255u], w);
 #endif
         }
         __syncthreads();
-        if (t < 256) {                                // fold the warps' histograms into warp 0's
-            int s = 0;
-#pragma unroll
-            for (int w2 = 0; w2 < NWARPS; ++w2) s += hist[w2][t];
-            hist[0][t] = s;
-        }
-        __syncthreads();
-        // the digit: the first bin from the top where the count above reaches `width` (bin 0 when none of 255..1
-        // does).  Threads 0-255 (warps 0-7) prefix-sum the 256 bins in descending order instead of one thread
-        // walking them: the same digit and count above.
+        // Fold the warps' histograms directly in descending bin order into the warp prefix scan (saves 1 barrier/pass).
         int v = 0, x = 0;
         if (t < 256) {
-            v = hist[0][255 - t];
+            const int rbin = 255 - t;
+#pragma unroll
+            for (int w2 = 0; w2 < NWARPS; ++w2) v += hist[w2][rbin];
             x = v;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
@@ -958,7 +964,6 @@ __global__ void __launch_bounds__(NT, MIN_BLK) block_topk_reg_kernel(const float
         __syncthreads();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        __syncthreads();
     }
     const uint32_t thr = prefix;
     const int eq_budget = width - above;
@@ -967,9 +972,9 @@ __global__ void __launch_bounds__(NT, MIN_BLK) block_topk_reg_kernel(const float
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
         if (w0 + j * 32 >= w1) break;
-        const int b = w0 + j * 32 + lane;
-        const int w = b < w1 ? (b < n_bid ? R : w_tail) : 0;
-        if (w == 0) continue;
+        const int b = b0 + j * 32;
+        if (b >= w1) continue;
+        const int w = b < n_bid ? R : w_tail;
         if (key[j] > thr) gt += w;
         else if (key[j] == thr) eq += w;
     }
@@ -3342,16 +3347,17 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     } else
 #if !defined(__HIPCC__)
     if (topk_512 && counted && reach <= 512 * 32) {
-        // 512-thread blocks: 3 blocks/SM for PER = 8 (<=40 regs -> 0 spills, up to 16K cells),
-        // 2 blocks/SM (64 regs/thread -> 0 spills!) for PER = 16/24/32 (up to 65.5K cells); identical ids.
+        // 512-thread blocks: 3 blocks/SM for PER = 8 (<=40 regs -> 0 spills, up to 16K cells);
+        // MIN_BLK=1 (128 regs/thread ceiling -> STACK:0, zero local-memory key spills across the 4 radix passes!)
+        // for PER = 16/24/32 (up to 65.5K cells; PER=16 still gets 2 blocks/SM if <=64 regs); identical ids.
         if (reach <= 512 * 8)
             block_topk_reg_kernel<8, 512, 3><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         else if (reach <= 512 * 16)
-            block_topk_reg_kernel<16, 512, 2><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_reg_kernel<16, 512, 1><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         else if (reach <= 512 * 24)
-            block_topk_reg_kernel<24, 512, 2><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_reg_kernel<24, 512, 1><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         else
-            block_topk_reg_kernel<32, 512, 2><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+            block_topk_reg_kernel<32, 512, 1><<<(unsigned) nq, 512, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     } else
 #endif
     if (reach <= (int64_t) TK_T * TK_PER)

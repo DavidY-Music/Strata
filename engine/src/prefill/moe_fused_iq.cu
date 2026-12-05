@@ -485,11 +485,18 @@ __device__ __forceinline__ uint32_t unpack_ksigns(uint32_t v) {
     const uint32_t p = __popc(v) & 1;
     return (v ^ p << 7) * 0x01010101u;
 }
-// 8 bytes of a codebook entry with the sign byte `s` (broadcast) applied: bits 0-3 to .x, 4-7 to .y
-__device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, uint32_t& qx, uint32_t& qy) {
-    const uint32_t m0 = __vcmpne4(s & 0x08040201u, 0), m1 = __vcmpne4(s & 0x80402010u, 0);
-    qx = __vsub4(gx ^ m0, m0);
-    qy = __vsub4(gy ^ m1, m1);
+__device__ __forceinline__ uint32_t unpack_ksigns_byte(uint32_t v) {
+    v &= 0x7Fu;
+    return v | ((__popc(v) & 1u) << 7);
+}
+// 8 nonzero codebook bytes (1..62) with 8-bit sign byte s8 applied (bits 0-3 to .x, 4-7 to .y):
+// (g ^ m) + c is exact two's complement with zero cross-byte carry since every IQ grid byte is >= 1,
+// replacing software-emulated __vcmpne4 / __vsub4 on sm_75+ with 6 single-cycle ALU ops per 4 bytes.
+__device__ __forceinline__ void signed8_b(uint32_t gx, uint32_t gy, uint32_t s8, uint32_t& qx, uint32_t& qy) {
+    const uint32_t c0 = ((s8 & 15u) * 0x00204081u) & 0x01010101u;
+    const uint32_t c1 = (((s8 >> 4) & 15u) * 0x00204081u) & 0x01010101u;
+    qx = (gx ^ (c0 * 255u)) + c0;
+    qy = (gy ^ (c1 * 255u)) + c1;
 }
 #if defined(__HIPCC__)
 // gfx11 (Aurora): the signs from a shared-memory table instead of the compare / subtract emulation.  An entry (one per
@@ -788,7 +795,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #if defined(__HIPCC__)
             signed8t(e.x, e.y, sgn[(w[1] >> (7 * l)) & 127], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(e.x, e.y, unpack_ksigns(w[1] >> (7 * l)), q[2 * l], q[2 * l + 1]);
+            signed8_b(e.x, e.y, unpack_ksigns_byte(w[1] >> (7 * l)), q[2 * l], q[2 * l + 1]);
 #endif
         }
         s0 = s1 = half_at(w[2]) * (float) ((w[1] >> 27) | 1) * 0.125f;
@@ -801,7 +808,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #if defined(__HIPCC__)
             signed8t(e.x, e.y, sgn[(c >> 9) & 127], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(e.x, e.y, unpack_ksigns(c >> 9), q[2 * l], q[2 * l + 1]);
+            signed8_b(e.x, e.y, unpack_ksigns_byte(c >> 9), q[2 * l], q[2 * l + 1]);
 #endif
         }
         const float d = half_at(w[2]);
@@ -817,7 +824,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #if defined(__HIPCC__)
             signed8t(e.x, e.y, sgn[(w[1] >> (8 * l)) & 255], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(e.x, e.y, ((w[1] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+            signed8_b(e.x, e.y, (w[1] >> (8 * l)) & 255, q[2 * l], q[2 * l + 1]);
 #endif
         }
         const float d = half_at(w[2]);
@@ -832,7 +839,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #if defined(__HIPCC__)
             signed8t(g[i0], g[i1], sgn[(w[2] >> (7 * l)) & 127], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(g[i0], g[i1], unpack_ksigns(w[2] >> (7 * l)), q[2 * l], q[2 * l + 1]);
+            signed8_b(g[i0], g[i1], unpack_ksigns_byte(w[2] >> (7 * l)), q[2 * l], q[2 * l + 1]);
 #endif
         }
         s0 = s1 = half_at(w[3]) * (float) (2 * (w[2] >> 28) + 1) * 0.25f;
@@ -846,8 +853,8 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
             signed8t(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
                      sgn[(w[2] >> (8 * l)) & 255], q[2 * l], q[2 * l + 1]);
 #else
-            signed8(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
-                    ((w[2] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
+            signed8_b(g[i0 | ((qh << (8 - 2 * l)) & 256)], g[i1 | ((qh << (7 - 2 * l)) & 256)],
+                      (w[2] >> (8 * l)) & 255, q[2 * l], q[2 * l + 1]);
 #endif
         }
         s0 = s1 = half_at(w[3]) * (float) (1 + 2 * (w[3] >> 24));
