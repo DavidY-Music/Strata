@@ -39,6 +39,7 @@ struct VitCpu::Impl {
     VitGeometry g;
     const CpuOps* ops = nullptr;
     int act_round = 0;                  // STRATA_VIT_REF_ROUND: 0 none, 1 BF16, 2 F16 (the weight's type)
+    bool use_bf16 = false;              // STRATA_VIT_BF16=1 + hardware AVX512_BF16 (VDPBF16PS)
     std::vector<float> patch_b, pos, post_w, post_b, mm0_b, mm2_b;
     Mat patch_w, mm0, mm2;
     std::vector<Layer> layers;
@@ -65,10 +66,24 @@ struct VitCpu::Impl {
             const int NR = ops->NR;
             const size_t ptiles = ((size_t) m.rows + NR - 1) / NR;
             m.pk.assign(ptiles * (size_t) m.cols * NR, 0);
-            for (int r = 0; r < m.rows; ++r) {
-                const uint16_t* src = &raw[(size_t) r * m.cols];
-                uint16_t* dst = &m.pk[(size_t) (r / NR) * m.cols * NR + (size_t) (r % NR)];
-                for (int k = 0; k < m.cols; ++k) dst[(size_t) k * NR] = src[k];
+            if (use_bf16 && m.kind == 1 && (m.cols & 1) == 0 && ops->gemm_bf16_packed != nullptr) {
+                // Pair-interleaved BF16 panel [ptile][K/2][NR][2] for direct VDPBF16PS without runtime unpack.
+                for (int r = 0; r < m.rows; ++r) {
+                    const uint16_t* src = &raw[(size_t) r * m.cols];
+                    uint16_t* panel = &m.pk[(size_t) (r / NR) * m.cols * NR];
+                    const size_t col = (size_t) (r % NR);
+                    for (int k = 0; k < m.cols; k += 2) {
+                        const size_t dst_off = ((size_t) (k >> 1) * NR + col) * 2;
+                        panel[dst_off] = src[k];
+                        panel[dst_off + 1] = src[k + 1];
+                    }
+                }
+            } else {
+                for (int r = 0; r < m.rows; ++r) {
+                    const uint16_t* src = &raw[(size_t) r * m.cols];
+                    uint16_t* dst = &m.pk[(size_t) (r / NR) * m.cols * NR + (size_t) (r % NR)];
+                    for (int k = 0; k < m.cols; ++k) dst[(size_t) k * NR] = src[k];
+                }
             }
             return true;
         }
@@ -101,13 +116,22 @@ struct VitCpu::Impl {
     }
 
     // C[M][w.rows] (init-mode, see CpuOps::gemm) = A[M][w.cols] * w^T (+ bias), optionally GELU on the result
-    void linear(const Mat& w, const float* A, size_t lda, int M, float* C, size_t ldc, int init, const float* bias, bool gelu, std::vector<std::vector<float>>& scratch) {
+    void linear(const Mat& w, const float* A, size_t lda, int M, float* C, size_t ldc, int init, const float* bias, bool gelu, std::vector<std::vector<float>>& scratch, std::vector<uint16_t>& a_bf16_buf) {
         const int NR = ops->NR, PW = 2 * NR, K = w.cols, N = w.rows;
         const int npan = (N + PW - 1) / PW;
         const int target = 4 * team->size();
         int mslabs = std::max(1, std::min((target + npan - 1) / npan, (M + 47) / 48));
         const int slab = (((M + mslabs - 1) / mslabs) + ops->MR - 1) / ops->MR * ops->MR;
         mslabs = (M + slab - 1) / slab;
+        const bool direct_bf16 = use_bf16 && w.kind == 1 && (K & 1) == 0 &&
+                                 ops->gemm_bf16_ab_packed != nullptr && ops->cvt_f32_bf16 != nullptr;
+        if (direct_bf16) {
+            const size_t need_a = (size_t) M * (size_t) K;
+            if (a_bf16_buf.size() < need_a) a_bf16_buf.resize(need_a);
+            rows_par(M, [&](int r) {
+                ops->cvt_f32_bf16(A + (size_t) r * lda, K, a_bf16_buf.data() + (size_t) r * (size_t) K);
+            });
+        }
         team->run(npan * mslabs, [&](int task, int thr) {
             const int p = task % npan, s = task / npan;
             const int m0 = s * slab, mr = std::min(slab, M - m0);
@@ -115,6 +139,19 @@ struct VitCpu::Impl {
             float* buf = scratch[(size_t) thr].data();
             for (int k0 = 0; k0 < K; k0 += kKC) {
                 const int kc = std::min(kKC, K - k0);
+                if (direct_bf16) {
+                    const uint16_t* Ap = a_bf16_buf.data() + (size_t) m0 * (size_t) K + (size_t) k0;
+                    for (int t = 0; t < 2; ++t) {
+                        const int tv = std::max(0, std::min(NR, nv - t * NR));
+                        if (tv <= 0) continue;
+                        const int col = n0 + t * NR;
+                        ops->gemm_bf16_ab_packed(Ap, (size_t) K, mr,
+                                                 &w.pk[((size_t) (p * 2 + t) * K + (size_t) k0) * NR], kc, tv,
+                                                 C + (size_t) m0 * ldc + col, ldc,
+                                                 k0 == 0 ? init : 1, bias ? bias + col : nullptr);
+                    }
+                    continue;
+                }
                 for (int t = 0; t < 2; ++t) {
                     const int tv = std::max(0, std::min(NR, nv - t * NR));
                     if (tv <= 0) continue;
@@ -145,6 +182,10 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
     m.g = g;
     m.ops = &cpu_ops(quant::best_isa());
+    {
+        const char* e = std::getenv("STRATA_VIT_BF16");
+        m.use_bf16 = (e != nullptr && e[0] != '\0' && std::atoi(e) != 0) && m.ops->gemm_bf16_packed != nullptr;
+    }
     // the patch embedding: the two temporal taps summed (a still picture is fed to both), kept float32 (a small matrix)
     {
         const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
@@ -224,6 +265,7 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
         tx[(size_t) t] = 2 * (b % nbx) + r % 2;
     }
     std::vector<std::vector<float>> scratch((size_t) nth, std::vector<float>((size_t) kKC * 2 * ops.NR));
+    std::vector<uint16_t> a_bf16_buf;
 
     // ---- patch embedding: im2col of a chunk of rows in merge order, one product; then the position table (bilinear, align corners) ----
     const int K0 = 3 * P * P;
@@ -241,7 +283,7 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
                     for (int ky = 0; ky < P; ++ky)
                         std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
             });
-            m.linear(m.patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
+            m.linear(m.patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch, a_bf16_buf);
         }
     }
     {
@@ -282,8 +324,13 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
     // ---- the layers ----
     const size_t slack = 256;                                    // the product with V reads up to a tile past a head's columns
     std::vector<float> qkv((size_t) N * 3 * D + slack, 0.0f), ctx((size_t) N * D);
+    const bool att_bf16_prepack = m.use_bf16 && (HD & 1) == 0 && ops.NR == 32 &&
+                                  ops.gemm_bf16_ab_packed != nullptr && ops.cvt_f32_bf16 != nullptr;
     const int Np = (N + 63) / 64 * 64;
-    std::vector<float> KT((size_t) H * HD * Np, 0.0f);
+    const int n_ktiles = (N + 31) / 32;
+    const int n_kblocks = (N + kTK - 1) / kTK;
+    const int n_vtiles = (HD + 31) / 32;
+    std::vector<float> KT(att_bf16_prepack ? 0 : (size_t) H * HD * Np, 0.0f);
     std::vector<float> hbuf((size_t) R * D), up((size_t) R * F);
     const int OD = (HD + 15) / 16 * 16;
     // Attention layout (RESULTS-OWN-3V.md D2): V packed per head (VP[h][j][d], rows of HD floats) instead of read in place from the qkv rows (a 3,456-float
@@ -292,7 +339,12 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
     static const bool vpack = [] { const char* e = std::getenv("STRATA_VIT_CPU_VPACK"); return !(e && std::atoi(e) == 0); }();
     static const int QB = [] { const char* e = std::getenv("STRATA_VIT_CPU_QB"); const int v = e ? std::atoi(e) : 0; return v >= kQB && v % kQB == 0 ? v : kQBDefault; }();
     const int attn_tasks_q = (N + QB - 1) / QB;
-    std::vector<float> VP(vpack ? (size_t) H * N * HD + slack : 0);
+    std::vector<float> VP((vpack && !att_bf16_prepack) ? (size_t) H * N * HD + slack : 0);
+    // Pre-packed BF16 Q, KT, and VP for zero-repack VDPBF16PS attention (half memory footprint, stays in L3).
+    std::vector<uint16_t> Q_bf16(att_bf16_prepack ? (size_t) H * (size_t) N * (size_t) HD : 0);
+    std::vector<uint16_t> KT_bf16(att_bf16_prepack ? (size_t) H * (size_t) n_ktiles * (size_t) HD * 32 : 0);
+    std::vector<uint16_t> VP_bf16(att_bf16_prepack ? (size_t) H * (size_t) n_kblocks * (size_t) n_vtiles * (size_t) kTK * 32 : 0);
+    std::vector<std::vector<uint16_t>> s_bf16_scr((size_t) nth, std::vector<uint16_t>(att_bf16_prepack ? (size_t) QB * (size_t) kTK : 0));
     std::vector<std::vector<float>> sscr((size_t) nth, std::vector<float>((size_t) QB * kTK + (size_t) QB * OD + 2 * QB));
     const size_t D3 = (size_t) 3 * D;
 
@@ -302,7 +354,7 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
             const int rn = std::min(R, N - r0);
             m.rows_par(rn, [&](int i) { ops.layernorm(x.data() + (size_t) (r0 + i) * D, hbuf.data() + (size_t) i * D, D, L.ln1_w.data(), L.ln1_b.data(), g.eps); });
             m.round_inplace(hbuf.data(), (size_t) rn * D, m.act_round);
-            m.linear(L.qkv, hbuf.data(), (size_t) D, rn, qkv.data() + (size_t) r0 * D3, D3, 0, L.qkv_b.data(), false, scratch);
+            m.linear(L.qkv, hbuf.data(), (size_t) D, rn, qkv.data() + (size_t) r0 * D3, D3, 0, L.qkv_b.data(), false, scratch, a_bf16_buf);
         }
         stage(1);
         m.rows_par(N, [&](int t) {       // the rotary on q and k (with the attention's scale on q, after the optional 16-bit rounding)
@@ -315,8 +367,47 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
             if (m.act_round) ops.round16(row, D3, 2);
             for (int i = 0; i < D; ++i) row[i] *= kq_scale;
         });
-        // K transposed per head: KT[h][d][j]
-        {
+        // K transposed per head: KT[h][d][j] (or pre-packed BF16 Q/KT/VP panels once per layer)
+        if (att_bf16_prepack) {
+            m.team->run(H * n_kblocks, [&](int task, int) {
+                const int hh = task / n_kblocks, kb = task % n_kblocks;
+                const int j0 = kb * kTK, tk = std::min(kTK, N - j0);
+                const int tk_even = (tk + 1) & ~1;
+                uint16_t qtmp[128], ktmp[128], vtmp[128];
+                // Pack Q_bf16[hh][j][0..HD), KT_bf16[hh][jt][HD/2][32][2], VP_bf16[hh][kb][vt][tk_even/2][32][2].
+                uint16_t* vp_blk = VP_bf16.data() + ((size_t) hh * (size_t) n_kblocks + (size_t) kb) * (size_t) n_vtiles * (size_t) kTK * 32;
+                // Zero padding in VP_bf16 for the last odd row or partial last tile
+                for (int vt = 0; vt < n_vtiles; ++vt) {
+                    const int vc = std::min(32, HD - vt * 32);
+                    if (vc < 32 || tk_even > tk) {
+                        std::memset(vp_blk + (size_t) vt * (size_t) kTK * 32, 0, (size_t) tk_even * 32 * sizeof(uint16_t));
+                    }
+                }
+                for (int jj = 0; jj < tk; ++jj) {
+                    const int j = j0 + jj;
+                    const float* qr_src = qkv.data() + (size_t) j * D3 + (size_t) hh * HD;
+                    const float* kr_src = qr_src + D;
+                    const float* vr_src = kr_src + D;
+                    ops.cvt_f32_bf16(qr_src, HD, qtmp);
+                    std::memcpy(Q_bf16.data() + ((size_t) hh * (size_t) N + (size_t) j) * (size_t) HD, qtmp, (size_t) HD * sizeof(uint16_t));
+                    ops.cvt_f32_bf16(kr_src, HD, ktmp);
+                    const int jt = j >> 5, jc = j & 31;
+                    uint16_t* kt_pan = KT_bf16.data() + ((size_t) hh * (size_t) n_ktiles + (size_t) jt) * (size_t) HD * 32;
+                    for (int d = 0; d < HD; d += 2) {
+                        const size_t off = ((size_t) (d >> 1) * 32 + (size_t) jc) * 2;
+                        kt_pan[off] = ktmp[d];
+                        kt_pan[off + 1] = ktmp[d + 1];
+                    }
+                    ops.cvt_f32_bf16(vr_src, HD, vtmp);
+                    const int jp = jj >> 1, jl = jj & 1;
+                    for (int vt = 0; vt < n_vtiles; ++vt) {
+                        const int d0 = vt * 32, vc = std::min(32, HD - d0);
+                        uint16_t* vp_pan = vp_blk + (size_t) vt * (size_t) kTK * 32 + (size_t) jp * 64;
+                        for (int c = 0; c < vc; ++c) vp_pan[c * 2 + jl] = vtmp[d0 + c];
+                    }
+                }
+            });
+        } else {
             const int jb = 64, njb = (N + jb - 1) / jb;
             m.team->run(H * njb, [&](int task, int) {
                 const int hh = task / njb, j0 = (task % njb) * jb, j1 = std::min(N, j0 + jb);
@@ -341,18 +432,47 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
             double ta = 0.0, tb = 0.0, tc = 0.0;
             const bool pa = prof && thr == 0;      // the split of the attention, sampled on the calling thread's tasks
             double t0 = pa ? pclock() : 0.0;
-            const float* Q = qkv.data() + (size_t) q0 * D3 + (size_t) hh * HD;
-            const float* KTh = KT.data() + (size_t) hh * HD * Np;
-            const float* Vh = vpack ? VP.data() + (size_t) hh * N * HD : qkv.data() + 2 * (size_t) D + (size_t) hh * HD;
-            const size_t ldv = vpack ? (size_t) HD : D3;
-            for (int j0 = 0; j0 < N; j0 += kTK) {
-                const int tk = std::min(kTK, N - j0);
-                ops.gemm(Q, D3, qr, KTh + j0, (size_t) Np, HD, tk, S, (size_t) kTK, 0, nullptr);
-                if (pa) { const double t = pclock(); ta += t - t0; t0 = t; }
-                ops.softmax_update(S, (size_t) kTK, qr, tk, mx, ls, O, (size_t) OD, HD);
-                if (pa) { const double t = pclock(); tb += t - t0; t0 = t; }
-                ops.gemm(S, (size_t) kTK, qr, Vh + (size_t) j0 * ldv, ldv, tk, HD, O, (size_t) OD, 1, nullptr);
-                if (pa) { const double t = pclock(); tc += t - t0; t0 = t; }
+            if (att_bf16_prepack) {
+                const uint16_t* Qh = Q_bf16.data() + ((size_t) hh * (size_t) N + (size_t) q0) * (size_t) HD;
+                const uint16_t* KTh_b = KT_bf16.data() + (size_t) hh * (size_t) n_ktiles * (size_t) HD * 32;
+                const uint16_t* VPh_b = VP_bf16.data() + (size_t) hh * (size_t) n_kblocks * (size_t) n_vtiles * (size_t) kTK * 32;
+                uint16_t* S_bf16 = s_bf16_scr[(size_t) thr].data();
+                for (int kb = 0; kb < n_kblocks; ++kb) {
+                    const int j0 = kb * kTK, tk = std::min(kTK, N - j0);
+                    const int tk_even = (tk + 1) & ~1;
+                    for (int jc = 0; jc < tk; jc += 32) {
+                        const int jt = (j0 + jc) >> 5;
+                        const int nc = std::min(32, tk - jc);
+                        ops.gemm_bf16_ab_packed(Qh, (size_t) HD, qr, KTh_b + (size_t) jt * (size_t) HD * 32, HD, nc, S + jc, (size_t) kTK, 0, nullptr);
+                    }
+                    if (pa) { const double t = pclock(); ta += t - t0; t0 = t; }
+                    ops.softmax_update(S, (size_t) kTK, qr, tk, mx, ls, O, (size_t) OD, HD);
+                    if (pa) { const double t = pclock(); tb += t - t0; t0 = t; }
+                    for (int r = 0; r < qr; ++r) {
+                        ops.cvt_f32_bf16(S + (size_t) r * kTK, tk, S_bf16 + (size_t) r * tk_even);
+                        if (tk_even > tk) S_bf16[(size_t) r * tk_even + tk] = 0;
+                    }
+                    const uint16_t* vp_blk = VPh_b + (size_t) kb * (size_t) n_vtiles * (size_t) kTK * 32;
+                    for (int vt = 0; vt < n_vtiles; ++vt) {
+                        const int nc = std::min(32, HD - vt * 32);
+                        ops.gemm_bf16_ab_packed(S_bf16, (size_t) tk_even, qr, vp_blk + (size_t) vt * (size_t) kTK * 32, tk_even, nc, O + vt * 32, (size_t) OD, 1, nullptr);
+                    }
+                    if (pa) { const double t = pclock(); tc += t - t0; t0 = t; }
+                }
+            } else {
+                const float* Q = qkv.data() + (size_t) q0 * D3 + (size_t) hh * HD;
+                const float* KTh = KT.data() + (size_t) hh * HD * Np;
+                const float* Vh = vpack ? VP.data() + (size_t) hh * N * HD : qkv.data() + 2 * (size_t) D + (size_t) hh * HD;
+                const size_t ldv = vpack ? (size_t) HD : D3;
+                for (int j0 = 0; j0 < N; j0 += kTK) {
+                    const int tk = std::min(kTK, N - j0);
+                    ops.gemm(Q, D3, qr, KTh + j0, (size_t) Np, HD, tk, S, (size_t) kTK, 0, nullptr);
+                    if (pa) { const double t = pclock(); ta += t - t0; t0 = t; }
+                    ops.softmax_update(S, (size_t) kTK, qr, tk, mx, ls, O, (size_t) OD, HD);
+                    if (pa) { const double t = pclock(); tb += t - t0; t0 = t; }
+                    ops.gemm(S, (size_t) kTK, qr, Vh + (size_t) j0 * ldv, ldv, tk, HD, O, (size_t) OD, 1, nullptr);
+                    if (pa) { const double t = pclock(); tc += t - t0; t0 = t; }
+                }
             }
             if (pa) { pt[8] += ta; pt[9] += tb; pt[10] += tc; pt[11] += 1.0; }
             for (int r = 0; r < qr; ++r) {
@@ -365,17 +485,17 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
         m.round_inplace(ctx.data(), ctx.size(), m.act_round);
         for (int r0 = 0; r0 < N; r0 += R) {      // x += o(ctx)
             const int rn = std::min(R, N - r0);
-            m.linear(L.o, ctx.data() + (size_t) r0 * D, (size_t) D, rn, x.data() + (size_t) r0 * D, (size_t) D, 2, L.o_b.data(), false, scratch);
+            m.linear(L.o, ctx.data() + (size_t) r0 * D, (size_t) D, rn, x.data() + (size_t) r0 * D, (size_t) D, 2, L.o_b.data(), false, scratch, a_bf16_buf);
         }
         stage(4);
         for (int r0 = 0; r0 < N; r0 += R) {      // x += down(gelu(up(LN2 x)))
             const int rn = std::min(R, N - r0);
             m.rows_par(rn, [&](int i) { ops.layernorm(x.data() + (size_t) (r0 + i) * D, hbuf.data() + (size_t) i * D, D, L.ln2_w.data(), L.ln2_b.data(), g.eps); });
             m.round_inplace(hbuf.data(), (size_t) rn * D, m.act_round);
-            m.linear(L.up, hbuf.data(), (size_t) D, rn, up.data(), (size_t) F, 0, L.up_b.data(), true, scratch);
+            m.linear(L.up, hbuf.data(), (size_t) D, rn, up.data(), (size_t) F, 0, L.up_b.data(), true, scratch, a_bf16_buf);
             m.round_inplace(up.data(), (size_t) rn * F, m.act_round);
             stage(5);
-            m.linear(L.down, up.data(), (size_t) F, rn, x.data() + (size_t) r0 * D, (size_t) D, 2, L.down_b.data(), false, scratch);
+            m.linear(L.down, up.data(), (size_t) F, rn, x.data() + (size_t) r0 * D, (size_t) D, 2, L.down_b.data(), false, scratch, a_bf16_buf);
             stage(6);
         }
     }
@@ -390,9 +510,9 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
     std::vector<float> m1((size_t) std::min(M, RM) * Hid);
     for (int r0 = 0; r0 < M; r0 += RM) {
         const int rn = std::min(RM, M - r0);
-        m.linear(m.mm0, h.data() + (size_t) r0 * Kin, (size_t) Kin, rn, m1.data(), (size_t) Hid, 0, m.mm0_b.data(), true, scratch);
+        m.linear(m.mm0, h.data() + (size_t) r0 * Kin, (size_t) Kin, rn, m1.data(), (size_t) Hid, 0, m.mm0_b.data(), true, scratch, a_bf16_buf);
         m.round_inplace(m1.data(), (size_t) rn * Hid, m.act_round);
-        m.linear(m.mm2, m1.data(), (size_t) Hid, rn, rows.data() + (size_t) r0 * O, (size_t) O, 0, m.mm2_b.data(), false, scratch);
+        m.linear(m.mm2, m1.data(), (size_t) Hid, rn, rows.data() + (size_t) r0 * O, (size_t) O, 0, m.mm2_b.data(), false, scratch, a_bf16_buf);
     }
     stage(7);
     if (prof)

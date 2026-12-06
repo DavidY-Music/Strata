@@ -412,15 +412,19 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         // tmpfs: take the pages now (ftruncate only sets the length).  With /dev/shm too small the load would die with a bus
         // error part-way; here a full tmpfs is a plain error at start, for every engine that maps the file (pages already
         // taken cost nothing), and the server then starts its replicas with private copies.  A file on a disk stays sparse.
+        bool is_tmpfs = false;
+        uint64_t tmpfs_need = 0;
 #ifdef __linux__
         {
             struct statfs sf{};
             if (fstatfs(fd, &sf) == 0 && (unsigned long) sf.f_type == 0x01021994ul) {
+                is_tmpfs = true;
                 // a memfd (or any tmpfs file not capped by a mount size) would take the RAM and then the OOM killer: check the
                 // free RAM and the cgroup's room for the pages that are not there yet before taking them
                 struct stat st2{};
                 const uint64_t have = fstat(fd, &st2) == 0 ? (uint64_t) st2.st_blocks * 512u : 0;
                 const uint64_t need = file_bytes > have ? file_bytes - have : 0;
+                tmpfs_need = need;
                 if (need > 0) {
                     const uint64_t tmpfs_avail = (uint64_t) sf.f_bavail * (uint64_t) sf.f_bsize;
                     if (tmpfs_avail > 0 && need > tmpfs_avail) {
@@ -456,17 +460,79 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             }
         }
 #endif
-        void* map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        const int e = errno;
+        // Align MAP_SHARED base to 2 MiB (at file offset 0) so Linux tmpfs THP can map 2 MiB PMD entries
+        // when /sys/kernel/mm/transparent_hugepage/shmem_enabled is "advise" / "within_size" / "always".
+        void* map = MAP_FAILED;
+        int map_errno = 0;
+#ifdef __linux__
+        if (is_tmpfs) {
+            constexpr uint64_t kAlign2M = 2ull << 20;
+            const uint64_t padded = file_bytes + kAlign2M;
+            void* raw = mmap(nullptr, (size_t) padded, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                const uintptr_t start = (uintptr_t) raw;
+                const uintptr_t aligned = (start + kAlign2M - 1) & ~(uintptr_t) (kAlign2M - 1);
+                void* fixed = mmap((void*) aligned, (size_t) file_bytes, PROT_READ | PROT_WRITE,
+                                   MAP_SHARED | MAP_FIXED, fd, 0);
+                if (fixed != MAP_FAILED) {
+                    if (aligned > start) munmap(raw, (size_t) (aligned - start));
+                    const uintptr_t end = aligned + (uintptr_t) file_bytes;
+                    const uintptr_t raw_end = start + (uintptr_t) padded;
+                    if (raw_end > end) munmap((void*) end, (size_t) (raw_end - end));
+                    map = fixed;
+                } else {
+                    munmap(raw, (size_t) padded);
+                }
+            }
+        }
+#endif
+        if (map == MAP_FAILED) {
+            map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            map_errno = errno;
+        }
         close(fd);
         if (map == MAP_FAILED) {
-            note = "cannot map shared arena " + shared_file + ": " + std::strerror(e);
+            note = "cannot map shared arena " + shared_file + ": " + std::strerror(map_errno);
             return nullptr;
         }
+        std::string shm_thp_note;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (is_tmpfs) {
+            std::string shmem_mode;
+            if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "r")) {
+                char line[128] = {0};
+                if (std::fgets(line, sizeof line, f) != nullptr) {
+                    const char* op = std::strchr(line, '[');
+                    const char* cl = op ? std::strchr(op, ']') : nullptr;
+                    if (op && cl) shmem_mode.assign(op + 1, cl);
+                }
+                std::fclose(f);
+            }
+            const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
+            const char* shm_thp = std::getenv("STRATA_ARENA_SHM_THP");
+            const bool opt_out = (no_thp != nullptr && no_thp[0] != '0') ||
+                                 (shm_thp != nullptr && shm_thp[0] == '0') ||
+                                 arena_no_thp_flag().load(std::memory_order_relaxed);
+            const bool mode_ok = (shmem_mode == "advise" || shmem_mode == "within_size" ||
+                                  shmem_mode == "always" || shmem_mode == "force");
+            if (!opt_out && mode_ok) {
+                const bool need_huge_check = (tmpfs_need > 0 && std::getenv("STRATA_ARENA_THP") == nullptr);
+                if (!need_huge_check || free_huge_bytes() >= tmpfs_need / 2) {
+                    if (madvise(map, (size_t) file_bytes, MADV_HUGEPAGE) == 0)
+                        shm_thp_note = "; tmpfs 2 MiB THP requested (shmem=" + shmem_mode + ")";
+                } else {
+                    shm_thp_note = "; tmpfs THP skipped: only " + std::to_string(free_huge_bytes() >> 30) +
+                                   " GiB free 2 MiB blocks";
+                }
+            } else if (!mode_ok && !shmem_mode.empty()) {
+                shm_thp_note = "; tmpfs 4 KB pages (shmem_enabled=" + shmem_mode + ")";
+            }
+        }
+#endif
         mapping_base = map;
         mapping_bytes = file_bytes;
         got = PageBacking::NormalPages;
-        note = "MAP_SHARED file " + shared_file + " (pack hash checked)";
+        note = "MAP_SHARED file " + shared_file + " (pack hash checked)" + shm_thp_note;
         return (uint8_t*) map + kSharedArenaHeaderBytes;
     }
 

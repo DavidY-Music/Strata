@@ -8117,13 +8117,62 @@ bool ArenaExpertSource::prewarm_shared_arena(const std::string& pack_dir, const 
         }
     }
 #endif
-    void* map = ::mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    const int map_err = errno;
+    void* map = MAP_FAILED;
+    int map_err = 0;
+#if defined(__linux__)
+    {
+        struct statfs sf_m{};
+        if (::fstatfs(fd, &sf_m) == 0 && (unsigned long) sf_m.f_type == 0x01021994ul) {
+            constexpr uint64_t kAlign2M = 2ull << 20;
+            const uint64_t padded = file_bytes + kAlign2M;
+            void* raw = ::mmap(nullptr, (size_t) padded, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                const uintptr_t start = (uintptr_t) raw;
+                const uintptr_t aligned = (start + kAlign2M - 1) & ~(uintptr_t) (kAlign2M - 1);
+                void* fixed = ::mmap((void*) aligned, (size_t) file_bytes, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED | MAP_FIXED, fd, 0);
+                if (fixed != MAP_FAILED) {
+                    if (aligned > start) ::munmap(raw, (size_t) (aligned - start));
+                    const uintptr_t end = aligned + (uintptr_t) file_bytes;
+                    const uintptr_t raw_end = start + (uintptr_t) padded;
+                    if (raw_end > end) ::munmap((void*) end, (size_t) (raw_end - end));
+                    map = fixed;
+                } else {
+                    ::munmap(raw, (size_t) padded);
+                }
+            }
+        }
+    }
+#endif
+    if (map == MAP_FAILED) {
+        map = ::mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        map_err = errno;
+    }
     ::close(fd);
     if (map == MAP_FAILED) {
         err = "prewarm_shared_arena: cannot mmap " + shared_arena_file + ": " + std::strerror(map_err);
         return false;
     }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    {
+        std::string shmem_mode;
+        if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "r")) {
+            char line[128] = {0};
+            if (std::fgets(line, sizeof line, f) != nullptr) {
+                const char* op = std::strchr(line, '[');
+                const char* cl = op ? std::strchr(op, ']') : nullptr;
+                if (op && cl) shmem_mode.assign(op + 1, cl);
+            }
+            std::fclose(f);
+        }
+        const char* no_thp = std::getenv("STRATA_NO_ARENA_THP");
+        const char* shm_thp = std::getenv("STRATA_ARENA_SHM_THP");
+        const bool opt_out = (no_thp != nullptr && no_thp[0] != '0') || (shm_thp != nullptr && shm_thp[0] == '0');
+        const bool mode_ok = (shmem_mode == "advise" || shmem_mode == "within_size" ||
+                              shmem_mode == "always" || shmem_mode == "force");
+        if (!opt_out && mode_ok) (void) ::madvise(map, (size_t) file_bytes, MADV_HUGEPAGE);
+    }
+#endif
     struct UnmapGuard {
         void* p = nullptr;
         uint64_t n = 0;

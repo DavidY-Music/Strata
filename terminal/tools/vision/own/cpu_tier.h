@@ -44,6 +44,15 @@ struct CpuOps {
     // row[kstride ..); pair j of a head turns by (c1, s1)[j] for j < hd/4, else by (c2, s2)[j - hd/4]), and the position table's bilinear add of one row.
     void (*rope_row)(float* row, size_t kstride, int heads, int hd, const float* c1, const float* s1, const float* c2, const float* s2);
     void (*pos_add)(float* xr, const float* a, const float* b, const float* c, const float* d, float dx, float dy, int D);
+    // Optional AVX-512 BF16 (VDPBF16PS) GEMM fast paths (null on tiers without AVX512_BF16):
+    // - cvt_f32_bf16: converts n contiguous FP32 values to BF16 (round-to-nearest-even).
+    // - gemm_bf16_ab_packed: A_bf16[M][K] (row stride lda_u16 uint16s, K even) * single NR-col panel B_pk[K/2][NR][2] (N <= NR).
+    // - gemm_bf16_packed: FP32 A[M][K] * single NR-col panel B_pk[K/2][NR][2] (packs A tiles on the fly).
+    // - gemm_bf16_f32: general FP32 A[M][K] * B[K][N] (K even) via on-the-fly BF16 conversion + VDPBF16PS.
+    void (*cvt_f32_bf16)(const float* src, int n, uint16_t* dst) = nullptr;
+    void (*gemm_bf16_ab_packed)(const uint16_t* A_bf16, size_t lda_u16, int M, const uint16_t* B_pk, int K, int N, float* C, size_t ldc, int init, const float* bias) = nullptr;
+    void (*gemm_bf16_packed)(const float* A, size_t lda, int M, const uint16_t* B_pk, int K, int N, float* C, size_t ldc, int init, const float* bias) = nullptr;
+    void (*gemm_bf16_f32)(const float* A, size_t lda, int M, const float* B, size_t ldb, int K, int N, float* C, size_t ldc, int init, const float* bias) = nullptr;
 };
 
 const CpuOps& cpu_ops_scalar();
@@ -52,6 +61,8 @@ const CpuOps& cpu_ops_avx();
 const CpuOps& cpu_ops_avx2();      // defined only on x86-64 (cpu_ops_avx2 returns the scalar table elsewhere)
 const CpuOps& cpu_ops_avx512();
 const CpuOps& cpu_ops_neon();      // AArch64 only (cpu_ops_neon returns the scalar table elsewhere)
+void cpu_ops_install_avx512_bf16(CpuOps& ops);
+bool cpu_avx512_bf16_ok();
 
 // expf of the C library, out of line and compiled at the baseline (cpu_ops.cpp): the scalar tails of the tiers' softmax
 float cpu_tier_expf(float x);
