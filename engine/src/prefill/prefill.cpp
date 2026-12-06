@@ -1048,6 +1048,23 @@ inline bool pf_sg_dot() {
     return false;
 #endif
 }
+// STRATA_PF_R16 (opt-in, default 0): store hyper-connection residual R[T][HC][N] in 16-bit
+// ("bf16" / "1" -> 1 = BF16; "fp16" / "f16" / "2" -> 2 = FP16) across layers l=1..LE-1 after PLE,
+// halving gr_write_norm_rs DRAM traffic while keeping all FMA/RMSNorm/xn16 arithmetic in FP32 registers.
+inline int pf_r16_mode() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_PF_R16");
+        if (!e || !e[0] || e[0] == '0') return 0;
+        if (std::strcmp(e, "fp16") == 0 || std::strcmp(e, "f16") == 0 || std::strcmp(e, "2") == 0) return 2;
+        if (std::strcmp(e, "bf16") == 0 || std::strcmp(e, "1") == 0) return 1;
+        return 0;
+    }();
+    return mode;
+#else
+    return 0;
+#endif
+}
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
@@ -5406,6 +5423,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bool inj_ready = false;   // next half's hc_inject was fused into the previous half's gr_write_norm_rs_inject
         float* inj_cur = m.inj;
         float* inj_alt = m.inj_next;
+        bool any_steered = false;
+        for (int64_t ll = LB; ll < LE; ++ll) {
+            if (strata::kernels::cvec().covers(ll)) { any_steered = true; break; }
+        }
+        static const bool upmix_check_on = [] {
+            const char* e = std::getenv("STRATA_HC_UPMIX_CHECK");
+            return e != nullptr && std::atoi(e) > 0;
+        }();
+        const int r16_want = pf_r16_mode();
+        const bool r16_eligible =
+            r16_want > 0 && !gr_unfused() && !m.f16_io && !m.xn_f16 && !m.xn16_lo &&
+            pf_fuse_combine_write() && T >= 128 &&
+            pf_upmix_xn16() && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
+            !upmix_check_on && tap_rows == 0 && !kva_approx && !kva.capture && !any_steered &&
+#ifdef STRATA_WITH_LOOP
+            !loop_on && cyc_vis_ == nullptr &&
+#endif
+            m.region != nullptr && m.region_bytes >= (uint64_t) T * D * sizeof(uint16_t);
+        int r16_active = 0;   // 0 = FP32 m.R, 1 = BF16 in m.R, 2 = FP16 in m.R
         // #579 #613 (opt-in diagnosis, STRATA_PF_STEP_SYNC=1): the compute and copy streams are waited for after each
         // step named below, a step that took over 250 ms is logged, and a stall's report names the step it is in.
         // Slower (a sync per step); the bytes are the same.
@@ -5571,6 +5607,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 inj_ready = false;
             }
 #endif
+            if (r16_eligible && r16_active == 0 && !normed && (!ple_on || l >= 1)) {
+                pt.mark(kPfHcWrite, cs);
+                r16_pack_f32(m.R, reinterpret_cast<uint16_t*>(m.region), T * D, r16_want, m.cs);
+                if (cudaMemcpyAsync(m.R, m.region, (size_t) T * D * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                    err = std::string("prefill: r16 pack copy: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                r16_active = r16_want;
+            }
             for (int half = 0; half < 2; ++half) {
                 if (kva_moe_only && half == 1) {
                     // KVA moe-skip: the attention half wrote its output into R; this layer's MoE half has no consumer
@@ -5608,7 +5654,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
-                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16, r16_active);
                 m.gemm.invalidate_i8_x();
                 const bool use_inj_fused = normed && inj_ready && !gr_unfused();
                 normed = false;
@@ -5703,7 +5749,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                 } else {
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h,
-                             m.mixed_bf_lo);
+                             m.mixed_bf_lo, r16_active);
                 }
                 m.gemm.invalidate_i8_x();
 
@@ -8566,28 +8612,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             gr_combine_bf16_write_norm_rs_inject(m.R, reinterpret_cast<const uint16_t*>(m.Dm),
                                                                  m.slot_dev, m.w, m.shared, m.sg, inj_cur, HC,
                                                                  (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
-                                                                 ldx, (const uint16_t*) win->data, inj_alt);
+                                                                 ldx, (const uint16_t*) win->data, inj_alt, r16_active);
                             inj_ready = true;
                         } else {
                             gr_combine_bf16_write_norm_rs(m.R, reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w,
                                                           m.shared, m.sg, inj_cur, HC, (const float*) wnn->data, EPS,
-                                                          m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                                                          m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16, r16_active);
                             inj_ready = false;
                         }
                     } else if (fuse_inj) {
                         gr_write_norm_rs_inject(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16,
-                                                T, m.cs, ldx, (const uint16_t*) win->data, inj_alt, bo_i32.sx, bo_i32.sw);
+                                                T, m.cs, ldx, (const uint16_t*) win->data, inj_alt, bo_i32.sx, bo_i32.sw,
+                                                r16_active);
                         inj_ready = true;
                     } else
 #endif
                     {
                         gr_write_norm_rs(m.R, m.bo, inj_cur, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
-                                         m.xn16_lo, ldx, xf16, bo_i32.sx, bo_i32.sw);
+                                         m.xn16_lo, ldx, xf16, bo_i32.sx, bo_i32.sw, r16_active);
                         inj_ready = false;
                     }
                     normed = true;
                 } else {
-                    gr_write(m.R, m.bo, inj_cur, HC, T, m.cs, bo_i32.sx, bo_i32.sw);
+                    gr_write(m.R, m.bo, inj_cur, HC, T, m.cs, bo_i32.sx, bo_i32.sw, r16_active);
                     inj_ready = false;
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
@@ -8619,6 +8666,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                   (int) HC, (int) tap_rows, m.cs);
 #endif
             }
+        }
+        if (r16_active != 0) {
+            if (cudaMemcpyAsync(m.region, m.R, (size_t) T * D * sizeof(uint16_t),
+                                cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                err = std::string("prefill: r16 unpack copy: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            r16_unpack_f32(reinterpret_cast<const uint16_t*>(m.region), m.R, T * D, r16_active, m.cs);
+            r16_active = 0;
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (issuer.joinable()) {

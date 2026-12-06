@@ -20,10 +20,10 @@ void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t
              uint16_t* xn16_lo = nullptr, bool f16img = false);
 /// F-1: gr_norm without its FP32 output: the row scales rs[t*4 + c] and the BF16 image; gr_mix_r then reads R.
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);   // ldx: xn16's token stride (0 = 10240)
+                uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false, int r16_mode = 0);   // ldx: xn16's token stride (0 = 10240)
 /// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
-              int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
+              int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr, int r16_mode = 0);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
@@ -41,23 +41,25 @@ bool gr_hcdown_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* w_down, u
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false,
-                      const float* bo_sx = nullptr, const float* bo_sw = nullptr);
+                      const float* bo_sx = nullptr, const float* bo_sw = nullptr, int r16_mode = 0);
 /// Fused gr_write_norm_rs + next half's hc_inject projection ([T, D] BF16 xn16 x [HC, D]^T BF16 w_inj_next -> [T, HC]
 /// FP32 inj_out): avoids re-reading xn16 from DRAM for the tiny 4-output inject GEMM. `inj_out` must not alias `inj`.
 void gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
                              float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx,
                              const uint16_t* w_inj_next, float* inj_out,
-                             const float* bo_sx = nullptr, const float* bo_sw = nullptr);
+                             const float* bo_sx = nullptr, const float* bo_sw = nullptr, int r16_mode = 0);
 /// CUDA (STRATA_PF_FUSE_COMBINE_WRITE): 1-block-per-token fused moe_combine_bf16 + gr_write_norm_rs[_inject].
 /// Computes bo in registers (eliminating m.bo DRAM write/read) and stores inj_out directly (no memset, no atomicAdd).
 void gr_combine_bf16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
                                    const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                    const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
-                                   void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false);
+                                   void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0, bool f16img = false,
+                                   int r16_mode = 0);
 void gr_combine_bf16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
                                           const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                           const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
-                                          void* stream, int64_t ldx, const uint16_t* w_inj_next, float* inj_out);
+                                          void* stream, int64_t ldx, const uint16_t* w_inj_next, float* inj_out,
+                                          int r16_mode = 0);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
@@ -78,7 +80,10 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream,
-              const float* bo_sx = nullptr, const float* bo_sw = nullptr);
+              const float* bo_sx = nullptr, const float* bo_sw = nullptr, int r16_mode = 0);
+/// CUDA (STRATA_PF_R16): vectorized FP32 <-> 16-bit (r16_mode 1 = BF16, 2 = FP16) pack/unpack for residual stream R.
+void r16_pack_f32(const float* src, uint16_t* dst, int64_t n, int r16_mode, void* stream);
+void r16_unpack_f32(const uint16_t* src, float* dst, int64_t n, int r16_mode, void* stream);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
