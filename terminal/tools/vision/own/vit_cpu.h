@@ -28,7 +28,8 @@ public:
     VitCpu();
     ~VitCpu();
     // Reads the tower's weights (16-bit matrices as stored).  `g` must be supported() (the caller checks).
-    bool load(const Gguf& gg, const VitGeometry& g, std::string& err);
+    // threads <= 0: half the hardware threads, at most 16.
+    bool load(const Gguf& gg, const VitGeometry& g, std::string& err, int threads = 0);
 
     // img: a prepared picture.  rows: nx * ny rows of out_dim floats.  threads <= 0: half the hardware threads, at most 16.
     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);

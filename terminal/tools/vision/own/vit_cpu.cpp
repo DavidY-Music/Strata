@@ -2,11 +2,13 @@
 #include "vit_cpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 namespace strata_vit {
@@ -46,13 +48,13 @@ struct VitCpu::Impl {
     std::unique_ptr<Team> team;
     int team_threads = 0;
 
-    bool read_f(const Gguf& gg, const std::string& name, std::vector<float>& dst, std::string& err) {
+    bool read_f(const Gguf& gg, const std::string& name, std::vector<float>& dst, std::string& err) const {
         const GgufTensorInfo* t = gg.tensor(name);
         if (!t) { err = "the mmproj file lacks the tensor " + name; return false; }
         dst.resize((size_t) t->nelem());
         return gg.read_f32(*t, dst.data(), err);
     }
-    bool read_m(const Gguf& gg, const std::string& name, Mat& m, std::string& err) {
+    bool read_m(const Gguf& gg, const std::string& name, Mat& m, std::string& err) const {
         const GgufTensorInfo* t = gg.tensor(name);
         if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
         m.cols = (int) t->ne[0];
@@ -68,14 +70,21 @@ struct VitCpu::Impl {
             m.pk.assign(ptiles * (size_t) m.cols * NR, 0);
             if (use_bf16 && m.kind == 1 && (m.cols & 1) == 0 && ops->gemm_bf16_packed != nullptr) {
                 // Pair-interleaved BF16 panel [ptile][K/2][NR][2] for direct VDPBF16PS without runtime unpack.
-                for (int r = 0; r < m.rows; ++r) {
-                    const uint16_t* src = &raw[(size_t) r * m.cols];
-                    uint16_t* panel = &m.pk[(size_t) (r / NR) * m.cols * NR];
-                    const size_t col = (size_t) (r % NR);
-                    for (int k = 0; k < m.cols; k += 2) {
-                        const size_t dst_off = ((size_t) (k >> 1) * NR + col) * 2;
-                        panel[dst_off] = src[k];
-                        panel[dst_off + 1] = src[k + 1];
+                // K-blocked in 64-element tiles so both src and dst slices fit in L1D during pack.
+                for (int r0 = 0; r0 < m.rows; r0 += NR) {
+                    const int rc = std::min(NR, m.rows - r0);
+                    uint16_t* panel = &m.pk[(size_t) (r0 / NR) * m.cols * NR];
+                    for (int k0 = 0; k0 < m.cols; k0 += 64) {
+                        const int k1 = std::min(m.cols, k0 + 64);
+                        for (int rr = 0; rr < rc; ++rr) {
+                            const uint16_t* src = &raw[(size_t) (r0 + rr) * m.cols];
+                            for (int k = k0; k < k1; k += 2) {
+                                const size_t dst_off = ((size_t) (k >> 1) * NR + (size_t) rr) * 2;
+                                uint32_t pair = 0;
+                                std::memcpy(&pair, src + k, sizeof pair);
+                                std::memcpy(panel + dst_off, &pair, sizeof pair);
+                            }
+                        }
                     }
                 }
             } else {
@@ -125,33 +134,78 @@ struct VitCpu::Impl {
         mslabs = (M + slab - 1) / slab;
         const bool direct_bf16 = use_bf16 && w.kind == 1 && (K & 1) == 0 &&
                                  ops->gemm_bf16_ab_packed != nullptr && ops->cvt_f32_bf16 != nullptr;
+        const bool a_fits_l3 = (size_t) M * (size_t) K * sizeof(uint16_t) <= (16u << 20);
         if (direct_bf16) {
             const size_t need_a = (size_t) M * (size_t) K;
             if (a_bf16_buf.size() < need_a) a_bf16_buf.resize(need_a);
-            rows_par(M, [&](int r) {
-                ops->cvt_f32_bf16(A + (size_t) r * lda, K, a_bf16_buf.data() + (size_t) r * (size_t) K);
-            });
+            if (a_fits_l3) {
+                // Store A in K-blocked contiguous layout: block k0 holds [M][kc] at offset k0 * M.
+                // Parallelize over (k_block, row_chunk) so each thread writes a single contiguous stream.
+                const int nkb = (K + kKC - 1) / kKC;
+                const int rper = 64, nrchunks = (M + rper - 1) / rper;
+                team->run(nkb * nrchunks, [&](int task, int) {
+                    const int kb = task / nrchunks, rc = task % nrchunks;
+                    const int k0 = kb * kKC, kc = std::min(kKC, K - k0);
+                    const int r0 = rc * rper, r1 = std::min(M, r0 + rper);
+                    uint16_t* dst_blk = a_bf16_buf.data() + (size_t) k0 * (size_t) M;
+                    for (int r = r0; r < r1; ++r) {
+                        ops->cvt_f32_bf16(A + (size_t) r * lda + k0, kc, dst_blk + (size_t) r * (size_t) kc);
+                    }
+                });
+            } else {
+                // Large A (> 16 MiB BF16, > 32 MiB FP32, e.g. FFN down): single sequential pass over A to avoid DRAM re-reads.
+                rows_par(M, [&](int r) {
+                    ops->cvt_f32_bf16(A + (size_t) r * lda, K, a_bf16_buf.data() + (size_t) r * (size_t) K);
+                });
+            }
         }
         team->run(npan * mslabs, [&](int task, int thr) {
             const int p = task % npan, s = task / npan;
             const int m0 = s * slab, mr = std::min(slab, M - m0);
             const int n0 = p * PW, nv = std::min(PW, N - n0);
+            if (direct_bf16) {
+                if (a_fits_l3) {
+                    // A fits in L3: tile M outer (kMC=36) so C (9 KiB) + Ap (18 KiB) + Bp (16 KiB) stay L1D-resident
+                    // across all k0, while full-K weight panels (<= 144 KiB) stay L2-resident across all m_sub.
+                    constexpr int kMC = 36;
+                    for (int m_sub = m0; m_sub < m0 + mr; m_sub += kMC) {
+                        const int mc = std::min(kMC, m0 + mr - m_sub);
+                        for (int k0 = 0; k0 < K; k0 += kKC) {
+                            const int kc = std::min(kKC, K - k0);
+                            const uint16_t* Ap = a_bf16_buf.data() + (size_t) k0 * (size_t) M + (size_t) m_sub * (size_t) kc;
+                            for (int t = 0; t < 2; ++t) {
+                                const int tv = std::max(0, std::min(NR, nv - t * NR));
+                                if (tv <= 0) continue;
+                                const int col = n0 + t * NR;
+                                ops->gemm_bf16_ab_packed(Ap, (size_t) kc, mc,
+                                                         &w.pk[((size_t) (p * 2 + t) * K + (size_t) k0) * NR], kc, tv,
+                                                         C + (size_t) m_sub * ldc + col, ldc,
+                                                         k0 == 0 ? init : 1, bias ? bias + col : nullptr);
+                            }
+                        }
+                        if (gelu) ops->gelu(C + (size_t) m_sub * ldc + n0, ldc, mc, nv);
+                    }
+                } else {
+                    for (int k0 = 0; k0 < K; k0 += kKC) {
+                        const int kc = std::min(kKC, K - k0);
+                        const uint16_t* Ap = a_bf16_buf.data() + (size_t) m0 * (size_t) K + (size_t) k0;
+                        for (int t = 0; t < 2; ++t) {
+                            const int tv = std::max(0, std::min(NR, nv - t * NR));
+                            if (tv <= 0) continue;
+                            const int col = n0 + t * NR;
+                            ops->gemm_bf16_ab_packed(Ap, (size_t) K, mr,
+                                                     &w.pk[((size_t) (p * 2 + t) * K + (size_t) k0) * NR], kc, tv,
+                                                     C + (size_t) m0 * ldc + col, ldc,
+                                                     k0 == 0 ? init : 1, bias ? bias + col : nullptr);
+                        }
+                    }
+                    if (gelu) ops->gelu(C + (size_t) m0 * ldc + n0, ldc, mr, nv);
+                }
+                return;
+            }
             float* buf = scratch[(size_t) thr].data();
             for (int k0 = 0; k0 < K; k0 += kKC) {
                 const int kc = std::min(kKC, K - k0);
-                if (direct_bf16) {
-                    const uint16_t* Ap = a_bf16_buf.data() + (size_t) m0 * (size_t) K + (size_t) k0;
-                    for (int t = 0; t < 2; ++t) {
-                        const int tv = std::max(0, std::min(NR, nv - t * NR));
-                        if (tv <= 0) continue;
-                        const int col = n0 + t * NR;
-                        ops->gemm_bf16_ab_packed(Ap, (size_t) K, mr,
-                                                 &w.pk[((size_t) (p * 2 + t) * K + (size_t) k0) * NR], kc, tv,
-                                                 C + (size_t) m0 * ldc + col, ldc,
-                                                 k0 == 0 ? init : 1, bias ? bias + col : nullptr);
-                    }
-                    continue;
-                }
                 for (int t = 0; t < 2; ++t) {
                     const int tv = std::max(0, std::min(NR, nv - t * NR));
                     if (tv <= 0) continue;
@@ -176,7 +230,7 @@ VitCpu::~VitCpu() = default;
 const VitGeometry& VitCpu::geometry() const { return impl_->g; }
 const char* VitCpu::isa_name() const { return impl_->ops ? impl_->ops->name : "none"; }
 
-bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err, int threads) {
     Impl& m = *impl_;
     std::string why;
     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
@@ -186,6 +240,8 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
         const char* e = std::getenv("STRATA_VIT_BF16");
         m.use_bf16 = (e != nullptr && e[0] != '\0' && std::atoi(e) != 0) && m.ops->gemm_bf16_packed != nullptr;
     }
+    const int nth = threads > 0 ? threads : (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+    if (!m.team || m.team_threads != nth) { m.team.reset(new Team(nth)); m.team_threads = nth; }
     // the patch embedding: the two temporal taps summed (a still picture is fed to both), kept float32 (a small matrix)
     {
         const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
@@ -204,20 +260,38 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
         m.patch_w.cols = 3 * g.patch * g.patch;
         m.patch_w.f32 = std::move(w);
     }
-    if (!m.read_f(gg, "v.patch_embd.bias", m.patch_b, err) || !m.read_f(gg, "v.position_embd.weight", m.pos, err) || !m.read_f(gg, "v.post_ln.weight", m.post_w, err) ||
-        !m.read_f(gg, "v.post_ln.bias", m.post_b, err) || !m.read_m(gg, "mm.0.weight", m.mm0, err) || !m.read_f(gg, "mm.0.bias", m.mm0_b, err) ||
-        !m.read_m(gg, "mm.2.weight", m.mm2, err) || !m.read_f(gg, "mm.2.bias", m.mm2_b, err))
+    if (!m.read_f(gg, "v.patch_embd.bias", m.patch_b, err) || !m.read_f(gg, "v.position_embd.weight", m.pos, err) ||
+        !m.read_f(gg, "v.post_ln.weight", m.post_w, err) || !m.read_f(gg, "v.post_ln.bias", m.post_b, err))
         return false;
+    // Load and panel-pack all transformer layers + mm0/mm2 in parallel (Gguf::read_raw/read_f32 open per-call handles).
     m.layers.assign((size_t) g.layers, Layer{});
-    for (int il = 0; il < g.layers; ++il) {
-        Layer& L = m.layers[(size_t) il];
-        const std::string p = "v.blk." + std::to_string(il) + ".";
-        if (!m.read_f(gg, p + "ln1.weight", L.ln1_w, err) || !m.read_f(gg, p + "ln1.bias", L.ln1_b, err) || !m.read_f(gg, p + "ln2.weight", L.ln2_w, err) ||
-            !m.read_f(gg, p + "ln2.bias", L.ln2_b, err) || !m.read_m(gg, p + "attn_qkv.weight", L.qkv, err) || !m.read_f(gg, p + "attn_qkv.bias", L.qkv_b, err) ||
-            !m.read_m(gg, p + "attn_out.weight", L.o, err) || !m.read_f(gg, p + "attn_out.bias", L.o_b, err) || !m.read_m(gg, p + "ffn_up.weight", L.up, err) ||
-            !m.read_f(gg, p + "ffn_up.bias", L.up_b, err) || !m.read_m(gg, p + "ffn_down.weight", L.down, err) || !m.read_f(gg, p + "ffn_down.bias", L.down_b, err))
-            return false;
-    }
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    m.team->run(g.layers + 2, [&](int task, int) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        std::string lerr;
+        bool ok = false;
+        if (task < g.layers) {
+            Layer& L = m.layers[(size_t) task];
+            const std::string p = "v.blk." + std::to_string(task) + ".";
+            ok = m.read_f(gg, p + "ln1.weight", L.ln1_w, lerr) && m.read_f(gg, p + "ln1.bias", L.ln1_b, lerr) &&
+                 m.read_f(gg, p + "ln2.weight", L.ln2_w, lerr) && m.read_f(gg, p + "ln2.bias", L.ln2_b, lerr) &&
+                 m.read_m(gg, p + "attn_qkv.weight", L.qkv, lerr) && m.read_f(gg, p + "attn_qkv.bias", L.qkv_b, lerr) &&
+                 m.read_m(gg, p + "attn_out.weight", L.o, lerr) && m.read_f(gg, p + "attn_out.bias", L.o_b, lerr) &&
+                 m.read_m(gg, p + "ffn_up.weight", L.up, lerr) && m.read_f(gg, p + "ffn_up.bias", L.up_b, lerr) &&
+                 m.read_m(gg, p + "ffn_down.weight", L.down, lerr) && m.read_f(gg, p + "ffn_down.bias", L.down_b, lerr);
+        } else if (task == g.layers) {
+            ok = m.read_m(gg, "mm.0.weight", m.mm0, lerr) && m.read_f(gg, "mm.0.bias", m.mm0_b, lerr);
+        } else {
+            ok = m.read_m(gg, "mm.2.weight", m.mm2, lerr) && m.read_f(gg, "mm.2.bias", m.mm2_b, lerr);
+        }
+        if (!ok) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (err.empty()) err = lerr;
+            failed.store(true, std::memory_order_relaxed);
+        }
+    });
+    if (failed.load()) return false;
     m.act_round = vit_cpu_round_kind(m.layers.empty() ? 0 : m.layers[0].qkv.kind, std::getenv("STRATA_VIT_REF_ROUND"));
     return true;
 }

@@ -78,17 +78,17 @@ int own_reader_run(const OwnReaderOptions& o) {
     }
 #endif
     if (!o.gpu) {
+        if (threads <= 0) threads = (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
         // the CPU path of the own tower is the fast tower (VitCpu); STRATA_VIT_CPU=ref selects the float32 reference (VitRef: the oracle, for tests)
         const char* sel = std::getenv("STRATA_VIT_CPU");
         if (!(sel && std::string(sel) == "ref")) {
             fast.reset(new VitCpu());
-            if (!fast->load(gg, geo, err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
+            if (!fast->load(gg, geo, err, threads)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
         } else {
             cpu.reset(new VitRef());
             if (!cpu->load(gg, geo, err)) return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
         }
         if (own_reader_inject_failure("load")) return fail("cannot load the vision encoder " + o.mmproj + injected, 1);
-        if (threads <= 0) threads = (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     }
     std::fprintf(stderr, "strata-vision: own tower (%s, %d layers, width %d) loaded in %.1f s, %s\n", geo.projector.c_str(), geo.layers, geo.width,
                  std::chrono::duration<double>(clock::now() - load_t0).count(), o.gpu ? "on the GPU" : ("on the CPU, " + std::to_string(threads) + " threads").c_str());
